@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format
+is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
+this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] — Unreleased
+
+### Added
+
+- `urun_pipecat.UrunLLMService`: an OpenAI-compatible LLM service for the
+  uRun inference endpoint (`https://inference.urun.sh/v1`), built on
+  Pipecat's `OpenAILLMService`.
+  - Default uRun base URL; bearer auth with a uRun organization API key
+    (`api_key` argument or the `URUN_API_KEY` environment variable), with a
+    loud construction-time error when no key is available.
+  - Reasoning deltas (`reasoning_content` on the streaming delta) are mapped
+    to `LLMThoughtStartFrame` / `LLMThoughtTextFrame` / `LLMThoughtEndFrame`
+    — never `LLMTextFrame` — so reasoning reaches observers and logging
+    without being sent to TTS.
+  - `voice_profile` setting reserved for the uRun voice streaming profile;
+    off by default and raises `NotImplementedError` if enabled.
+- `urun_pipecat.UrunTTSService`: a thin OpenAI TTS wrapper for uRun's
+  `/v1/audio/speech` lane (24 kHz mono PCM16). Defaults the base URL, the
+  uRun API key (same loud construction-time check), model
+  `qwen3-tts-customvoice:bf16`, voice "Ryan", and 24 kHz; accepts any voice
+  string — uRun validates voices server-side against the model's published
+  list and answers a `400` naming the accepted set, so no client-side copy
+  of the list (the base class's OpenAI voice allowlist is the one check the
+  override removes).
+- `urun_pipecat.UrunSTTService`: streaming STT over uRun's realtime
+  transcription session (`wss://inference.urun.sh/v1/realtime`), a thin
+  subclass of Pipecat's `OpenAIRealtimeSTTService`. Defaults the realtime
+  URL, the uRun API key (same loud construction-time check), model
+  `nemotron-3.5-asr:fp16` and English; appends the model id to the session
+  URL at connect time (`&model=...`, URL-encoded), because uRun binds the
+  session to its model at WebSocket upgrade time; requires
+  `turn_detection=False` — uRun offers no server-side VAD on this session
+  yet, so the pipeline's local VAD drives the audio-buffer commits.
+- `examples/foundational.py`: a single-file Daily voice pipeline (Silero VAD,
+  uRun LLM, `UrunSTTService`, and `UrunTTSService`). STT runs over uRun's
+  realtime transcription session, not yet deployed on the hosted endpoint;
+  the example documents that transcription fails until the lane lands.
+- Package skeleton (`pyproject.toml`, `src/` layout, `py.typed`), README,
+  tests, and GitHub Actions CI (ruff + pytest on Python 3.11–3.13).
+
+[0.1.0]: https://github.com/urun-sh/urun-pipecat

@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Tooling
+.venv/
+.pytest_cache/
+.ruff_cache/
+.uv/
+
+# Agent working files (never committed)
+AGENT-BRIEF.md
+AGENT-COMMON.md
+PR-BODY.md
+REF-*.md
+REF-scratch/
+
+# Local credentials — committed templates may hold placeholder values only.
+.env
+.env.*
+!.env.example
+*.key
+*.pem

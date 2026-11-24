@@ -1,0 +1,161 @@
+# urun-pipecat
+
+[uRun](https://urun.sh) LLM service for [Pipecat](https://pipecat.ai) — build
+voice agents and pipelines on uRun's OpenAI-compatible inference endpoint.
+
+`UrunLLMService` extends Pipecat's `OpenAILLMService` to work with
+`https://inference.urun.sh/v1`:
+
+- **OpenAI-compatible chat completions** — streaming, tools, structured
+  output, all through the endpoint's `/v1/chat/completions` lane.
+- **Reasoning as thought frames** — reasoning-capable uRun models stream
+  reasoning on the delta's `reasoning_content` field (never inside
+  `content`). The service maps it to `LLMThoughtStartFrame` /
+  `LLMThoughtTextFrame` / `LLMThoughtEndFrame`, so reasoning is available to
+  observers and logging without being sent to TTS.
+- **Loud authentication** — a uRun API key is required at construction
+  (argument or `URUN_API_KEY`); a missing key fails immediately, not on the
+  first request.
+
+`UrunTTSService` is a thin wrapper over Pipecat's `OpenAITTSService` for
+uRun's `/v1/audio/speech` lane (24 kHz mono PCM16): the same defaults
+(endpoint, API-key handling, `qwen3-tts-customvoice:bf16`, voice "Ryan",
+24 kHz) and any voice string — uRun validates voices server-side against
+the model's published list and answers a `400` naming the accepted set, so
+the client does not duplicate the list.
+
+```python
+from urun_pipecat import UrunTTSService
+
+tts = UrunTTSService()  # uses URUN_API_KEY from the environment
+```
+
+`UrunSTTService` extends Pipecat's `OpenAIRealtimeSTTService` for uRun's
+realtime transcription session (`wss://inference.urun.sh/v1/realtime`):
+streaming interim and final transcript frames, the same loud API-key
+handling, and the default model `nemotron-3.5-asr:fp16`. uRun binds the
+session to its model at WebSocket upgrade time, so the service appends
+`&model=...` to the session URL at connect time. The session offers no
+server-side turn detection yet, so the service requires the pipeline's
+local VAD (e.g. Silero), which drives the audio-buffer commits.
+
+```python
+from urun_pipecat import UrunSTTService
+
+stt = UrunSTTService()  # uses URUN_API_KEY from the environment
+```
+
+Maintained by [uRun](https://urun.sh). See the
+[uRun docs](https://docs.urun.sh) for the inference API reference.
+
+## Installation
+
+```bash
+pip install urun-pipecat
+```
+
+or with [uv](https://docs.astral.sh/uv/):
+
+```bash
+uv add urun-pipecat
+```
+
+## Usage
+
+```python
+from urun_pipecat import UrunLLMService
+
+llm = UrunLLMService()  # uses URUN_API_KEY from the environment
+```
+
+or explicitly:
+
+```python
+llm = UrunLLMService(
+    api_key="urun_sk_...",
+    settings=UrunLLMService.Settings(
+        model="qwen3.8-27b",  # any id from GET /v1/models
+        system_instruction="You are a helpful voice assistant.",
+    ),
+)
+```
+
+Use it anywhere a Pipecat LLM service fits, e.g. in a `Pipeline`:
+
+```python
+pipeline = Pipeline(
+    [
+        transport.input(),
+        stt,
+        user_aggregator,
+        llm,  # <- UrunLLMService
+        tts,
+        transport.output(),
+        assistant_aggregator,
+    ]
+)
+```
+
+See [`examples/foundational.py`](examples/foundational.py) for a complete,
+runnable voice pipeline.
+
+## Environment variables
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `URUN_API_KEY` | yes (unless `api_key` is passed) | A uRun organization API key. |
+| `URUN_MODEL` | no | Model id for the example; any id from `GET /v1/models`. |
+| `DAILY_ROOM_URL` | for the example | Daily room URL for the voice pipeline. |
+| `DAILY_TOKEN` | no | Daily meeting token for the example. |
+
+## Running the example
+
+The foundational example is a Daily voice pipeline: Silero VAD and the
+three uRun services — the LLM (`UrunLLMService`), streaming STT
+(`UrunSTTService` over uRun's realtime transcription session,
+`nemotron-3.5-asr:fp16`; the pipeline's local VAD drives the commits), and
+TTS (`UrunTTSService`: `qwen3-tts-customvoice:bf16`, voice "Ryan",
+24 kHz).
+
+STT runs over uRun's realtime transcription session, which is **not yet
+deployed** on the hosted endpoint — transcription requests fail until it
+lands (the LLM and TTS lanes work today).
+
+```bash
+pip install "urun-pipecat[example]"
+export URUN_API_KEY="urun_sk_..."
+export DAILY_ROOM_URL="https://your-domain.daily.co/?room=..."
+python -m examples.foundational
+```
+
+## Models
+
+uRun has no default model: `GET /v1/models` with your API key is the
+authoritative list. The service's default model constant is a convenience
+only; pass your own via `settings=UrunLLMService.Settings(model=...)`. See
+the [uRun inference API docs](https://docs.urun.sh) for the request/response
+contract, including how reasoning streams on `reasoning_content`.
+
+## Version compatibility
+
+Tested with [pipecat-ai](https://pypi.org/project/pipecat-ai/) **1.11.0**
+(the minimum) and **1.17.0** (current at the time of testing), via
+`pipecat-ai[openai]`; the example also needs the `daily` and `silero`
+extras. The dependency is pinned `>=1.11.0,<2.0`.
+
+The test suite runs offline, against local fakes of uRun's lanes, and is
+run against both versions:
+
+```bash
+python -m venv .venv-min
+.venv-min/bin/pip install "pipecat-ai[openai]==1.11.0" -e ".[dev,example]"
+.venv-min/bin/python -m pytest tests -q
+
+python -m venv .venv-current
+.venv-current/bin/pip install "pipecat-ai[openai]==1.17.0" -e ".[dev,example]"
+.venv-current/bin/python -m pytest tests -q
+```
+
+## License
+
+BSD-2-Clause. See [LICENSE](LICENSE).

@@ -35,9 +35,20 @@ realtime transcription session (`wss://inference.urun.sh/v1/realtime`):
 streaming interim and final transcript frames, the same loud API-key
 handling, and the default model `nemotron-3.5-asr:fp16`. uRun binds the
 session to its model at WebSocket upgrade time, so the service appends
-`&model=...` to the session URL at connect time. The session offers no
-server-side turn detection yet, so the service requires the pipeline's
-local VAD (e.g. Silero), which drives the audio-buffer commits.
+`&model=...` to the session URL at connect time and strips the model
+from the session configuration it sends afterwards (the bound session
+refuses an update naming one). The session offers no server-side turn
+detection yet, so the service requires the pipeline's local VAD
+(e.g. Silero), which drives the audio-buffer commits.
+
+Final transcripts are commit-driven: the server finalizes a turn only
+when the client commits the buffer, so finals arrive at utterance
+boundaries — each local-VAD stop, and input end — rather than
+continuously, and interim text between boundaries is not durable. The
+service holds audio back until the session is configured (appending
+before the session update would lock the session out of
+transcription), so an utterance that starts immediately after the
+pipeline starts still produces its final.
 
 ```python
 from urun_pipecat import UrunSTTService

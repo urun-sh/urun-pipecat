@@ -37,6 +37,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   session to its model at WebSocket upgrade time; requires
   `turn_detection=False` — uRun offers no server-side VAD on this session
   yet, so the pipeline's local VAD drives the audio-buffer commits.
+  - Finals are commit-driven: the server finalizes a turn only on a
+    client commit, so the service commits at every utterance boundary —
+    each local-VAD stop (the parent's behavior) and input end — and
+    holds appended audio back until the session is configured, because
+    an append that lands before the `session.update` locks the session
+    as plain realtime and no transcript ever arrives. The transcription
+    model is stripped from the outgoing `session.update` (the session is
+    already bound to it at upgrade time); a boundary commit that fires
+    while audio is still held back is deferred until it flushes, so a
+    turn that starts before the session is ready still ends at its own
+    boundary. Uncommitted interim text is not durable across
+    boundaries.
 - `examples/foundational.py`: a single-file Daily voice pipeline (Silero VAD,
   uRun LLM, `UrunSTTService`, and `UrunTTSService`). STT runs over uRun's
   realtime transcription session, not yet deployed on the hosted endpoint;

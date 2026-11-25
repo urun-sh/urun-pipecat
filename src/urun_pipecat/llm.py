@@ -31,12 +31,14 @@ from pipecat.services.settings import NOT_GIVEN, NotGiven
 URUN_API_BASE_URL = "https://inference.urun.sh/v1"
 """Base URL of the hosted uRun inference endpoint (OpenAI-compatible)."""
 
-DEFAULT_URUN_MODEL = "qwen3.8-27b"
+DEFAULT_URUN_MODEL = "qwen3.8-27b:nvfp4"
 """Default model id.
 
-This is a convenience default only — uRun has no default model. Any model id
-returned by ``GET /v1/models`` for your organization's API key can be used;
-pass your own via ``settings=UrunLLMService.Settings(model=...)``. See the
+Model ids are exact catalog ids — a name plus its quantization suffix, as
+returned by ``GET /v1/models`` for your organization's API key. The hosted
+endpoint does not resolve bare names for API keys, so the default pins the
+full id. Any model id from that listing can be used instead; pass your own
+via ``settings=UrunLLMService.Settings(model=...)``. See the
 uRun inference API documentation for the authoritative model list.
 """
 

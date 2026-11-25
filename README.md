@@ -88,7 +88,7 @@ or explicitly:
 llm = UrunLLMService(
     api_key="urun_sk_...",
     settings=UrunLLMService.Settings(
-        model="qwen3.8-27b",  # any id from GET /v1/models
+        model="qwen3.8-27b:nvfp4",  # any id from GET /v1/models
         system_instruction="You are a helpful voice assistant.",
     ),
 )

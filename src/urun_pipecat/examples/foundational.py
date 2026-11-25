@@ -7,25 +7,28 @@
 A single-file voice pipeline: Daily transport, Silero VAD, and the three
 uRun services — ``UrunLLMService``, ``UrunSTTService`` (uRun's realtime
 transcription session; the pipeline's local VAD drives the commits), and
-``UrunTTSService`` — pointed at uRun's hosted inference endpoint.
-
-STT runs over uRun's realtime transcription session, which is being
-deployed on the hosted endpoint; until it lands, transcription of spoken
-questions will fail.
+``UrunTTSService`` — pointed at uRun's hosted inference endpoint, or any
+other deployment through the environment variables below.
 
 Environment variables:
 
 - ``URUN_API_KEY`` (required) — a uRun organization API key.
 - ``DAILY_ROOM_URL`` (required) — an existing Daily room URL.
 - ``DAILY_TOKEN`` (optional) — a Daily meeting token.
-- ``URUN_MODEL`` (optional) — any model id from ``GET /v1/models``.
-  Defaults to ``urun_pipecat.DEFAULT_URUN_MODEL``.
+- ``URUN_BASE_URL`` (optional) — base URL of the chat and speech lanes,
+  overriding the hosted default.
+- ``URUN_STT_BASE_URL`` (optional) — WebSocket base URL of the realtime
+  transcription lane, overriding the hosted default.
+- ``URUN_MODEL``, ``URUN_TTS_MODEL``, ``URUN_STT_MODEL`` (optional) — model
+  ids from ``GET /v1/models``, overriding the service defaults.
 
-Run with::
+Install the example extras (Daily transport, Silero VAD) with
+``pip install "urun-pipecat[example]"`` and run with::
 
-    python -m examples.foundational
+    python -m urun_pipecat.examples.foundational
 """
 
+import asyncio
 import os
 import sys
 
@@ -43,11 +46,10 @@ from pipecat.services.llm_service import FunctionCallParams
 from pipecat.transports.daily.transport import DailyParams, DailyTransport
 from pipecat.workers.runner import WorkerRunner
 
-from urun_pipecat import (
-    DEFAULT_URUN_MODEL,
-    UrunLLMService,
-    UrunSTTService,
-    UrunTTSService,
+from urun_pipecat.examples.config import (
+    SYSTEM_INSTRUCTION,
+    ExampleConfig,
+    build_services,
 )
 
 SAMPLE_RATE = 24000
@@ -62,10 +64,18 @@ async def get_weather(params: FunctionCallParams, city: str):
     await params.result_callback(f"It's sunny in {city}.")
 
 
-def build_pipeline(room_url: str, token: str | None, api_key: str, model: str) -> tuple:
+def build_pipeline(
+    config: ExampleConfig,
+    room_url: str,
+    token: str | None,
+    *,
+    vad_analyzer: SileroVADAnalyzer | None = None,
+):
     """Construct the full voice pipeline. Offline-safe: no network is used.
 
     Returns the Daily transport, the pipeline worker, and the LLM context.
+    ``vad_analyzer`` overrides the Silero default (the tests pass a
+    deterministic one).
     """
     transport = DailyTransport(
         room_url,
@@ -78,29 +88,12 @@ def build_pipeline(room_url: str, token: str | None, api_key: str, model: str) -
         ),
     )
 
-    llm = UrunLLMService(
-        api_key=api_key,
-        settings=UrunLLMService.Settings(
-            model=model,
-            system_instruction=(
-                "You are a helpful assistant in a voice conversation. Your "
-                "responses will be spoken aloud, so avoid emojis, bullet "
-                "points, or other formatting that can't be spoken. Respond to "
-                "what the user said in a creative, helpful, and brief way."
-            ),
-        ),
-    )
-
-    tts = UrunTTSService(api_key=api_key)
-
-    # uRun's transcription session has no server VAD: the commits are driven
-    # by the pipeline's local VAD (Silero, below).
-    stt = UrunSTTService(api_key=api_key)
+    llm, stt, tts = build_services(config, system_instruction=SYSTEM_INSTRUCTION)
 
     context = LLMContext(tools=[get_weather])
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
+        user_params=LLMUserAggregatorParams(vad_analyzer=vad_analyzer or SileroVADAnalyzer()),
     )
 
     pipeline = Pipeline(
@@ -118,7 +111,6 @@ def build_pipeline(room_url: str, token: str | None, api_key: str, model: str) -
     worker = PipelineWorker(
         pipeline,
         params=PipelineParams(
-            allow_interruptions=True,
             enable_metrics=True,
             enable_usage_metrics=True,
         ),
@@ -128,8 +120,8 @@ def build_pipeline(room_url: str, token: str | None, api_key: str, model: str) -
 
 
 async def main():
-    api_key = os.environ.get("URUN_API_KEY")
-    if not api_key:
+    config = ExampleConfig.from_env()
+    if not config.api_key:
         print("Please set URUN_API_KEY to your uRun organization API key.", file=sys.stderr)
         sys.exit(1)
 
@@ -139,9 +131,8 @@ async def main():
         sys.exit(1)
 
     token = os.environ.get("DAILY_TOKEN") or None
-    model = os.environ.get("URUN_MODEL") or DEFAULT_URUN_MODEL
 
-    transport, worker, context = build_pipeline(room_url, token, api_key, model)
+    transport, worker, context = build_pipeline(config, room_url, token)
 
     runner = WorkerRunner()
 
@@ -164,6 +155,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    import asyncio
-
     asyncio.run(main())

@@ -140,6 +140,8 @@ already do, then wrap it before constructing the `PipelineWorker` (the
 worker runs the pipeline object it was constructed with):
 
 ```python
+from loguru import logger
+
 from urun_pipecat import UrunColocated, UrunColocationError
 
 try:

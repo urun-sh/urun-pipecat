@@ -47,11 +47,15 @@ from pipecat.frames.frames import (
     Frame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMMessagesAppendFrame,
     LLMRunFrame,
+    LLMServiceMetadataFrame,
     LLMSetToolsFrame,
     LLMTextFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
+    TTSStartedFrame,
+    TTSStoppedFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline, PipelineSink, PipelineSource
 from pipecat.processors.aggregators.llm_response_universal import (
@@ -105,6 +109,16 @@ chunks back until the session confirms. The queue bridges the
 sub-second connect window; ten seconds of speech means the session
 never came up, and the service fails loudly instead of silently
 banking an unbounded backlog.
+"""
+
+_STARTUP_CONFIRM_TIMEOUT = 10.0
+"""Wall-clock seconds the session waits for ``session.started``.
+
+The audio cap above only trips while speech keeps arriving; a silent
+caller could otherwise wait forever on a session whose confirmation
+never comes. Ten wall-clock seconds — the same budget the cap allots —
+is a dead session, not a slow one, and the deadline fails it the same
+loud, terminal way.
 """
 
 _COLOCATABLE_STT: dict[str, str] = {
@@ -267,6 +281,37 @@ def _sessions_url_from_base(base_url: str | None) -> str | None:
     return urlunparse((scheme, parsed.netloc, path, "", "", ""))
 
 
+def _validate_sessions_url(url: object) -> str:
+    """Validate the session URL the wrap will dial.
+
+    The session surface is a WebSocket endpoint. An ``http(s)://`` URL —
+    what a copy-paste of the chat lane's base URL produces — fails
+    here, at wrap time in the application's ``try/except``, instead of
+    as an obscure upgrade error when the pipeline runs.
+
+    Args:
+        url: The URL to validate.
+
+    Returns:
+        The validated URL, stripped of surrounding whitespace.
+
+    Raises:
+        UrunColocationError: The URL is not a ``ws://`` or ``wss://``
+            URL with a host.
+    """
+    if not isinstance(url, str) or not url.strip():
+        raise _refusal("the colocated session URL is empty; pass a ws:// or wss:// URL")
+    stripped = url.strip()
+    parsed = urlparse(stripped)
+    if parsed.scheme not in ("ws", "wss") or not parsed.netloc:
+        raise _refusal(
+            f"the colocated session URL {stripped!r} is not a WebSocket URL — the session "
+            "surface dials ws:// or wss:// (https://host/v1 becomes "
+            "wss://host/v1/live/sessions)"
+        )
+    return stripped
+
+
 class _ConsumedService:
     """One service handed over by the wrap, snapshotted at wrap time.
 
@@ -408,6 +453,50 @@ def _match_voice_pipeline(pipeline: object) -> _VoicePipelineMatch:
         processors[7],
     )
 
+    # The aggregators must be the halves of one pair. The session
+    # announces itself as a realtime LLM service, and the pair's
+    # assistant→user handoff — wired through that pairing — is what
+    # commits the user's message to the context before the assistant's
+    # reply, however fast the reply lands. Hand-built halves have no
+    # handoff, so they are refused rather than run misordered.
+    if getattr(assistant_aggregator, "_paired_user_aggregator", None) is not user_aggregator:
+        raise _refusal(
+            "the aggregators are not the halves of one LLMContextAggregatorPair (the "
+            "assistant aggregator is not paired with the user one); the colocated "
+            "session relies on the pair's realtime handoff to commit the user's "
+            "message before the assistant's reply"
+        )
+
+    # Muting has no surface on this wire: the session keeps hearing
+    # whatever audio is spoken into it, so a mute that only suppresses
+    # the transcripts would leave a muted transcript and an unmuted
+    # conversation diverging. Refused rather than half-honored.
+    mute_strategies = getattr(
+        getattr(user_aggregator, "_params", None), "user_mute_strategies", None
+    )
+    if mute_strategies:
+        raise _refusal(
+            f"the user aggregator carries {len(mute_strategies)} user mute strategies; "
+            "the colocated session has no mute surface — it keeps hearing the audio "
+            "while the transcripts are suppressed — so the wrap refuses rather than "
+            "silently ignoring the mute"
+        )
+
+    # An explicit realtime-mode opt-out leaves the user turn's commit to
+    # the turn-stop strategies, which this wire cannot pace; Pipecat
+    # itself would raise at StartFrame on the realtime announcement,
+    # outside the application's try/except. Refused at wrap time instead.
+    if (
+        getattr(user_aggregator, "_realtime_service_mode", None) is False
+        or getattr(assistant_aggregator, "_realtime_service_mode", None) is False
+    ):
+        raise _refusal(
+            "the aggregator pair has realtime service mode explicitly disabled "
+            "(realtime_service_mode=False); the colocated session is a realtime "
+            "service and relies on the mode's handoff to commit turns in order — "
+            "leave the mode unset (it auto-enables) or keep the pipeline standalone"
+        )
+
     stt_model = _settings_model(stt)
     llm_model = _settings_model(llm)
     tts_model = _settings_model(tts)
@@ -481,7 +570,8 @@ class UrunColocatedSession(WebsocketSTTService):
     aggregators and transport already understand: ``TranscriptionFrame``
     pieces for the user's speech, ``LLMFullResponseStartFrame`` /
     ``LLMTextFrame`` / ``LLMFullResponseEndFrame`` for the assistant's
-    turns, ``TTSAudioRawFrame`` for its speech.
+    turns, ``TTSStartedFrame`` / ``TTSAudioRawFrame`` /
+    ``TTSStoppedFrame`` for its speech.
 
     It handles:
 
@@ -490,12 +580,22 @@ class UrunColocatedSession(WebsocketSTTService):
       ``session.model``; the hub's front door refuses anything else,
       and audio appended before ``session.started`` is dropped
       server-side — so early audio is held back (capped, loudly failed)
-      until the session confirms.
+      until the session confirms, and a session that never confirms
+      within :data:`_STARTUP_CONFIRM_TIMEOUT` fails on a deadline
+      instead of stalling a silent caller forever.
+    - Turn ordering. The session announces itself as a realtime LLM
+      service (``LLMServiceMetadataFrame``), which auto-enables the
+      aggregators' realtime mode: the assistant's
+      ``LLMFullResponseStartFrame`` hands off the user turn's commit,
+      so the user's message always lands in the context before the
+      assistant's reply — however fast the server's reply arrives.
     - No reconnection. The conversation state lives server-side in the
       member's cascade; a silent reconnect would mint a fresh member
       session and continue as if the conversation had never happened —
       a hidden divergence. A lost session fails loudly instead, and
-      the application decides what to do.
+      the application decides what to do: a typed ``error`` event, a
+      socket that died without the server's ``session.closed`` ack,
+      and the startup deadline all fail the session terminally.
     - The graceful close. ``stop`` sends ``session.close`` and waits
       (bounded) for the ``session.closed`` ack that carries the final
       usage, then tears down. An unexpected close reason — the server
@@ -560,9 +660,17 @@ class UrunColocatedSession(WebsocketSTTService):
         self._pending_audio_bytes = 0
         self._session_started = False
         self._response_open = False
+        # The speech pair around a response's audio: the transport
+        # starts and stops its playout on these, and flushes trailing
+        # chunks on the stop — without them a reply's last audio never
+        # reaches the user.
+        self._speech_open = False
         self._closed_event = asyncio.Event()
+        # The startup deadline's task, cancelled on confirmation.
+        self._startup_watchdog_task: asyncio.Task | None = None
         self._warned_text_turns = False
         self._warned_tools = False
+        self._warned_messages_append = False
 
     @property
     def supports_ttfs(self) -> bool:
@@ -578,6 +686,25 @@ class UrunColocatedSession(WebsocketSTTService):
         that can never be satisfied here.
         """
         return False
+
+    async def broadcast_service_metadata(self):
+        """Announce both hats the session wears, at start.
+
+        The parent's broadcast carries the STT metadata (the
+        never-finalizes declaration above). This adds the session's
+        other hat: it is a realtime LLM service. Both aggregator halves
+        of the pair auto-enable realtime mode on that announcement, and
+        realtime mode is what orders the context writes on this wire —
+        the assistant's ``LLMFullResponseStartFrame`` commits the user
+        turn (the handoff), so the user's message always precedes the
+        assistant's reply however fast the reply lands. Without the
+        announcement, a reply that beats the user turn's speech-timeout
+        commit would write the assistant's message first.
+        """
+        await super().broadcast_service_metadata()
+        await self.broadcast_frame_instance(
+            LLMServiceMetadataFrame(service_name=self.name, is_realtime_service=True)
+        )
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up, verify the wrap still holds, and connect.
@@ -605,12 +732,24 @@ class UrunColocatedSession(WebsocketSTTService):
             self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
 
     async def _disconnect(self):
-        """Tear down the receive loop and the socket."""
+        """Tear down the receive loop, the deadline, and the socket."""
         await super()._disconnect()
+        self._cancel_startup_watchdog()
         if self._receive_task:
             await self.cancel_task(self._receive_task, timeout=1.0)
             self._receive_task = None
         await self._disconnect_websocket()
+
+    def _cancel_startup_watchdog(self):
+        """Cancel the startup deadline's task, if it is still armed.
+
+        Called on confirmation (it is no longer needed) and on teardown
+        (the session is going away either way). The task handle is
+        cleared first so a late cancel cannot fire twice.
+        """
+        task, self._startup_watchdog_task = self._startup_watchdog_task, None
+        if task is not None:
+            task.cancel()
 
     async def _connect_websocket(self):
         """Dial the session surface and start the colocated session.
@@ -647,6 +786,31 @@ class UrunColocatedSession(WebsocketSTTService):
                 },
             }
         )
+        # The dial is out; from here only the server's ``session.started``
+        # makes this a conversation. The deadline fails a session that
+        # never confirms — the audio cap alone would only catch callers
+        # who keep talking into the void.
+        if self._startup_watchdog_task is None:
+            self._startup_watchdog_task = self.create_task(self._startup_deadline())
+
+    async def _startup_deadline(self):
+        """Fail a session that never confirms ``session.started``.
+
+        Waits out :data:`_STARTUP_CONFIRM_TIMEOUT` after the
+        ``session.start`` went out; if the confirmation never came —
+        and the session did not fail some other way meanwhile — the
+        session is dead, not slow, and fails terminally: the
+        conversation state lives server-side and was never minted, so
+        there is nothing to preserve and no reconnection to hide
+        behind.
+        """
+        await asyncio.sleep(_STARTUP_CONFIRM_TIMEOUT)
+        if self._session_started or self._closed_event.is_set() or self._disconnecting:
+            return
+        await self._fail_session(
+            f"no session.started within {_STARTUP_CONFIRM_TIMEOUT}s of the "
+            f"session.start at {self._sessions_url}; the session is dead, not slow"
+        )
 
     async def _disconnect_websocket(self):
         """Close the session socket."""
@@ -674,6 +838,31 @@ class UrunColocatedSession(WebsocketSTTService):
                 error_msg=f"{self}: error sending to the session: {e}", exception=e
             )
 
+    def _is_keepalive_ready(self) -> bool:
+        """Hold keepalives until the session has confirmed.
+
+        Silence appended before ``session.started`` is dropped
+        server-side (the front door wants the ``session.start`` as the
+        first frame), so a keepalive that fires during the connect
+        window is wasted.
+        """
+        return self._session_started and super()._is_keepalive_ready()
+
+    async def _send_keepalive(self, silence: bytes):
+        """Deliver keepalive silence as session audio, in the JSON wire format.
+
+        The parent's default writes the raw PCM bytes straight to the
+        socket — the binary framing every other WebSocket STT speaks.
+        This session's wire is JSON end to end, so the silence goes out
+        the same way speech does: through ``_send_audio``, which
+        resamples it to the session's rate and wraps it in
+        ``session.input_audio.append``. It is real audio submitted to
+        the session, so it counts toward usage the same way the
+        parent counts its own keepalives.
+        """
+        await self._send_audio(silence)
+        self._record_stt_audio_usage(silence)
+
     async def run_stt(self, audio: bytes):
         """Send user audio to the colocated session.
 
@@ -689,6 +878,44 @@ class UrunColocatedSession(WebsocketSTTService):
         await self._send_audio(audio)
         yield None
 
+    async def _teardown_dead_session(self):
+        """Mark the session dead and tear its socket down (no error push).
+
+        The shared core of every terminal failure: the session stops
+        being usable (audio stops flowing to it), stops being startable
+        (held-back speech is dropped — the app that catches the error
+        decides what to re-send where, not the library), is marked
+        disconnecting (the parent's teardown stays quiet instead of
+        reporting a second, generic error), and its socket is closed.
+        """
+        self._session_started = False
+        self._pending_audio.clear()
+        self._pending_audio_bytes = 0
+        self._disconnecting = True
+        if self._websocket is not None:
+            websocket, self._websocket = self._websocket, None
+            try:
+                await websocket.close()
+            except Exception:
+                pass  # the socket was already dying; it is down either way
+
+    async def _fail_session(self, message: str, exception: Exception | None = None):
+        """Fail the session terminally: torn down and surfaced once.
+
+        The terminal failures — a typed session error, a socket that
+        died without the server's ``session.closed`` ack, a session
+        that never confirmed — all funnel through here: teardown (see
+        :meth:`_teardown_dead_session`) plus exactly one
+        ``force_treat_as_permanent`` error, so the application sees
+        the failure instead of a silent stall or a half-alive service.
+        """
+        await self._teardown_dead_session()
+        await self.push_error(
+            error_msg=f"{self}: {message}",
+            exception=exception,
+            force_treat_as_permanent=True,
+        )
+
     async def _send_audio(self, audio: bytes):
         """Resample, hold back until started, then append.
 
@@ -696,22 +923,32 @@ class UrunColocatedSession(WebsocketSTTService):
             audio: Raw audio bytes at the pipeline sample rate.
 
         Raises:
-            RuntimeError: Held-back audio passed its cap while the
-                session never confirmed — the session is dead, and the
-                speech is not silently banked.
+            RuntimeError: Held-back audio would pass its cap while the
+                session never confirmed — the session is failed
+                terminally and the speech is not silently banked.
         """
         audio = await self._resampler.resample(audio, self.sample_rate, URUN_COLOCATED_SAMPLE_RATE)
         if not audio:
             return
         if not self._session_started:
-            self._pending_audio.append(audio)
-            self._pending_audio_bytes += len(audio)
-            if self._pending_audio_bytes > _PENDING_AUDIO_MAX_BYTES:
-                raise RuntimeError(
-                    f"{self}: {self._pending_audio_bytes} bytes of audio held back and the "
-                    f"session at {self._sessions_url} never confirmed session.started; "
+            if self._pending_audio_bytes + len(audio) > _PENDING_AUDIO_MAX_BYTES:
+                message = (
+                    f"{self._pending_audio_bytes + len(audio)} bytes of audio held back and "
+                    f"the session at {self._sessions_url} never confirmed session.started; "
                     "giving up rather than silently banking speech"
                 )
+                # The cap is checked before the append so the over-cap
+                # chunk is not banked against a session that is about to
+                # be failed: the failure is terminal and the backlog is
+                # dropped with the session (see _teardown_dead_session).
+                await self._fail_session(message)
+                # The per-call raise is the pipeline's own failure
+                # signal for this chunk — the frame machinery reports
+                # it upstream with a traceback on top of the terminal
+                # error above.
+                raise RuntimeError(f"{self}: {message}")
+            self._pending_audio.append(audio)
+            self._pending_audio_bytes += len(audio)
             return
         await self._ws_send(
             {"type": "session.input_audio.append", "audio": base64.b64encode(audio).decode("utf-8")}
@@ -773,11 +1010,38 @@ class UrunColocatedSession(WebsocketSTTService):
                 "colocated session; they stay on the pipeline's context for the "
                 "standalone services only"
             )
+        elif isinstance(frame, LLMMessagesAppendFrame) and not self._warned_messages_append:
+            self._warned_messages_append = True
+            logger.warning(
+                f"{self}: messages appended to the context (LLMMessagesAppendFrame) have "
+                "no path to the colocated engine — realtime mode routes the frame here "
+                "for the service to take into its session, but this session's engine "
+                "cannot be handed messages out of band (v1); the frame flows on for "
+                "the aggregators' bookkeeping only"
+            )
 
     async def _receive_messages(self):
-        """Read the session's events until the socket closes."""
-        async for message in self._websocket:
-            await self._dispatch_event(json.loads(message))
+        """Read the session's events until the socket closes.
+
+        The loop's own end is the one close the parent does not make
+        terminal: its handler either reports a generic "connection
+        closed by server" as recoverable (reconnection is off, but the
+        report stays non-permanent for ``send_with_retry``'s sake) or,
+        on a clean close frame, reports nothing at all. On this wire
+        only the server's ``session.closed`` ends a session well; any
+        other exit is the session dying mid-conversation, so the
+        finally fails it terminally — once, and only if something else
+        has not already.
+        """
+        try:
+            async for message in self._websocket:
+                await self._dispatch_event(json.loads(message))
+        finally:
+            if not self._closed_event.is_set() and not self._disconnecting:
+                await self._fail_session(
+                    "the session's socket closed without the server's session.closed "
+                    "ack — the conversation state is gone with it"
+                )
 
     async def _dispatch_event(self, event: dict):
         """Map one session event to pipeline frames.
@@ -804,10 +1068,17 @@ class UrunColocatedSession(WebsocketSTTService):
     async def _handle_session_started(self, event: dict):
         """Mark the session live and release the held-back audio in order.
 
+        The flag flips only after the backlog has drained: audio
+        arriving while the drain is still sending would otherwise jump
+        the queue — appended straight to the socket while earlier chunks
+        wait in the deque — and the one ordering this wire cares about
+        is the order the user spoke in. Chunks that land during the
+        drain queue behind it, so the release is FIFO end to end.
+
         Args:
             event: The ``session.started`` event.
         """
-        self._session_started = True
+        self._cancel_startup_watchdog()
         while self._pending_audio:
             chunk = self._pending_audio.popleft()
             self._pending_audio_bytes -= len(chunk)
@@ -817,6 +1088,7 @@ class UrunColocatedSession(WebsocketSTTService):
                     "audio": base64.b64encode(chunk).decode("utf-8"),
                 }
             )
+        self._session_started = True
 
     async def _handle_input_transcript_delta(self, event: dict):
         """Push the user's transcript piece as a ``TranscriptionFrame``.
@@ -856,21 +1128,33 @@ class UrunColocatedSession(WebsocketSTTService):
     async def _handle_output_audio_delta(self, event: dict):
         """Push the assistant's speech as raw 24 kHz mono PCM audio.
 
+        The first chunk of a response opens the speech pair with a
+        ``TTSStartedFrame``: the transport starts its playout tracking
+        on it, and without the pair a reply's trailing chunks are never
+        flushed to the user (the transport buffers until the stop).
+
         Args:
             event: The ``session.output_audio.delta`` event.
         """
         delta = event.get("delta") or ""
         if delta:
+            if not self._speech_open:
+                self._speech_open = True
+                await self.push_frame(TTSStartedFrame())
             audio = base64.b64decode(delta)
             await self.push_frame(TTSAudioRawFrame(audio, URUN_COLOCATED_SAMPLE_RATE, 1))
 
     async def _handle_usage_updated(self, event: dict):
-        """Close any open response framing on the turn's usage beat.
+        """Close any open response and speech framing on the turn's usage beat.
 
         This wire has no explicit turn marker: the usage beat that
         accompanies each turn's end is the boundary. A mid-turn
         billing beat would split one response into two context
-        messages — bookkeeping only, nothing spoken changes.
+        messages — bookkeeping only, nothing spoken changes. The
+        speech pair closes after the response pair: the words end the
+        context message, then ``TTSStoppedFrame`` tells the transport
+        the voice is done, flushing its trailing chunks and marking
+        the bot stopped speaking.
 
         Args:
             event: The ``session.usage.updated`` event.
@@ -878,6 +1162,9 @@ class UrunColocatedSession(WebsocketSTTService):
         if self._response_open:
             self._response_open = False
             await self.push_frame(LLMFullResponseEndFrame())
+        if self._speech_open:
+            self._speech_open = False
+            await self.push_frame(TTSStoppedFrame())
 
     async def _handle_session_closed(self, event: dict):
         """Record the server's final ack, surfacing unexpected reasons.
@@ -924,8 +1211,12 @@ class UrunColocatedSession(WebsocketSTTService):
         # Terminal: with reconnection off, the session can do no more
         # work after a typed error, so the report also costs it its
         # usability (audio stops flowing to it) — the application sees
-        # the failure, not a silent stall.
+        # the failure, not a silent stall. The teardown also marks the
+        # session disconnecting, so the receive loop's own unwind (the
+        # raise below travels through it) reports nothing on top of
+        # this — the failure surfaces exactly once.
         await self.push_error(error_msg=msg, force_treat_as_permanent=True)
+        await self._teardown_dead_session()
         raise Exception(msg)
 
 
@@ -960,6 +1251,12 @@ def UrunColocated(pipeline: Pipeline, *, sessions_url: str | None = None) -> Pip
       context for the standalone pipeline.
     - The pool does not yet consume the system instruction (v1); it is
       forwarded on the session for when it does, and the wrap warns.
+    - The aggregators must be the halves of one
+      ``LLMContextAggregatorPair``: the session announces itself as a
+      realtime service and the pair's handoff commits each user
+      message before the assistant's reply. Hand-built halves, user
+      mute strategies, and an explicit ``realtime_service_mode=False``
+      are refused at wrap time.
     - Wrap before constructing the ``PipelineWorker`` — the worker runs
       the pipeline object it was constructed with.
 
@@ -967,9 +1264,12 @@ def UrunColocated(pipeline: Pipeline, *, sessions_url: str | None = None) -> Pip
         pipeline: The standalone voice pipeline to colocate. It is
             consumed, not mutated: its services are not wired into the
             wrapped pipeline and should not be reused or changed.
-        sessions_url: The WebSocket URL of the session surface.
-            Defaults to the URL derived from the LLM service's base
-            URL (``https://host/v1`` → ``wss://host/v1/live/sessions``).
+        sessions_url: The WebSocket URL of the session surface, as a
+            ``ws://`` or ``wss://`` URL. Defaults to the URL derived
+            from the LLM service's base URL
+            (``https://host/v1`` → ``wss://host/v1/live/sessions``);
+            anything else is refused at wrap time, not as an upgrade
+            error when the pipeline runs.
 
     Returns:
         A new pipeline running the conversation on one colocated
@@ -986,9 +1286,10 @@ def UrunColocated(pipeline: Pipeline, *, sessions_url: str | None = None) -> Pip
     _wrap_disclosures(match, context, instructions)
 
     dial = f"{URUN_S2S_POOL}/{match.stt_token}/{match.llm_token}/{match.tts_token}"
+    effective_sessions_url = _validate_sessions_url(sessions_url or match.sessions_url)
     session = UrunColocatedSession(
         api_key=match.api_key,
-        sessions_url=sessions_url or match.sessions_url,
+        sessions_url=effective_sessions_url,
         dial=dial,
         instructions=instructions,
         consumed=(

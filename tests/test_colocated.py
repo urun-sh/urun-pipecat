@@ -45,17 +45,22 @@ from pipecat.frames.frames import (
     LLMTextFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
+    TTSStartedFrame,
+    TTSStoppedFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
+    LLMAssistantAggregator,
     LLMContextAggregatorPair,
+    LLMUserAggregator,
     LLMUserAggregatorParams,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.turns.user_mute.always_user_mute_strategy import AlwaysUserMuteStrategy
 from pipecat.turns.user_stop.speech_timeout_user_turn_stop_strategy import (
     SpeechTimeoutUserTurnStopStrategy,
 )
@@ -148,6 +153,8 @@ def _build_voice_pipeline(
     tts_model: str | None = None,
     context: LLMContext | None = None,
     vad_analyzer: VADAnalyzer | None = None,
+    mute_strategies: list | None = None,
+    realtime_service_mode: bool | None = None,
 ):
     """Build the standalone voice pipeline an application builds.
 
@@ -189,7 +196,9 @@ def _build_voice_pipeline(
             user_turn_strategies=UserTurnStrategies(
                 stop=[SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=0.6)]
             ),
+            user_mute_strategies=mute_strategies or [],
         ),
+        realtime_service_mode=realtime_service_mode,
     )
     pipeline = Pipeline(
         [
@@ -224,6 +233,17 @@ def _original_intact(pipeline: Pipeline, stt, llm, tts, user_aggregator, assista
     assert pipeline.processors[5] is tts
     assert pipeline.processors[3] is user_aggregator
     assert pipeline.processors[7] is assistant_aggregator
+
+
+def _links(pipeline: Pipeline) -> list:
+    """Snapshot the processors' graph wiring (``link()``'s ``_next``/``_prev``).
+
+    A refusal must leave this untouched too, not just the processor
+    list: the links are the runnable part of the pipeline, and a matcher
+    bug that rewired them would leave the "untouched" original unable
+    to run as built.
+    """
+    return [(id(p), id(p._next), id(p._prev)) for p in pipeline.processors]
 
 
 @dataclass
@@ -282,6 +302,9 @@ class FakeGPTLiveServer:
     stall_start: bool = False
     close_reason: str = "close_requested"
     error_on_start: dict | None = None
+    # Close the socket right after session.started without ever
+    # sending a session.closed — the server dying mid-conversation.
+    silent_close_after_start: bool = False
     _server: object | None = None
 
     async def start(self) -> "FakeGPTLiveServer":
@@ -337,6 +360,9 @@ class FakeGPTLiveServer:
                 if self.error_on_start:
                     error = json.dumps({"type": "error", "error": self.error_on_start})
                     await websocket.send(error)
+                if self.silent_close_after_start:
+                    await websocket.close()
+                    return
             elif kind == "session.input_audio.append":
                 audio = base64.b64decode(event["audio"])
                 (self.pre_start_audio if not started else self.appended_audio).append(audio)
@@ -514,12 +540,40 @@ class TestWrapContract:
         assert wrapped.processors[5] is assistant_agg
         assert user_agg._context is context
 
-    def test_original_pipeline_is_untouched_after_a_successful_wrap(self):
-        pipeline, stt, llm, tts, _, user_agg, assistant_agg = _build_voice_pipeline(
+    def test_a_successful_wrap_relinks_the_original_processors_into_a_new_graph(self):
+        pipeline, stt, llm, tts, context, user_agg, assistant_agg = _build_voice_pipeline(
             host_base="inference.urun.sh:443"
         )
-        UrunColocated(pipeline)
+        original = pipeline.processors
+        wrapped = UrunColocated(pipeline)
+
+        # The original pipeline object keeps its processor list exactly
+        # as built — but the wrap RELINKS the processors it reuses into
+        # the wrapped graph (that is how Pipeline.__init__ works), so
+        # "untouched" can only mean the list here; the runnable graph is
+        # the wrapped pipeline's. The consumed services (STT, LLM, TTS)
+        # are left out of it entirely.
         _original_intact(pipeline, stt, llm, tts, user_agg, assistant_agg)
+
+        # The wrapped graph reuses the original's transport processors
+        # and aggregators — the same objects, in order — around the one
+        # session.
+        assert [id(p) for p in wrapped.processors] == [
+            id(wrapped.processors[0]),  # a fresh source
+            id(original[1]),  # transport input
+            id(wrapped.processors[2]),  # the session
+            id(original[3]),  # user aggregator
+            id(original[6]),  # transport output
+            id(original[7]),  # assistant aggregator
+            id(wrapped.processors[6]),  # a fresh sink
+        ]
+        assert isinstance(wrapped.processors[2], UrunColocatedSession)
+
+        # And the wrapped graph is one chain: every processor links to
+        # its neighbours, in list order, both ways.
+        for upstream, downstream in zip(wrapped.processors, wrapped.processors[1:]):
+            assert upstream._next is downstream
+            assert downstream._prev is upstream
 
     def test_package_services_and_stock_services_wrap_alike(self):
         # Behaviour, not class names: the package's own LLM service
@@ -644,9 +698,85 @@ class TestWrapContract:
             pipeline, stt, llm, tts, _, user_agg, assistant_agg = _build_voice_pipeline(
                 host_base="inference.urun.sh:443", **{field_name: model}
             )
+            before_links = _links(pipeline)
             with pytest.raises(UrunColocationError):
                 UrunColocated(pipeline)
             _original_intact(pipeline, stt, llm, tts, user_agg, assistant_agg)
+            # Untouched means runnable: the graph wiring too, not just
+            # the processor list.
+            assert _links(pipeline) == before_links
+
+    def test_hand_built_aggregators_refuse(self):
+        # The pair's assistant→user handoff is what commits the user's
+        # message before the assistant's reply; halves built outside an
+        # LLMContextAggregatorPair carry no handoff, so they are
+        # refused rather than run misordered.
+        stt = UrunSTTService(
+            api_key=TEST_KEY,
+            base_url="ws://inference.urun.sh:443/v1/realtime",
+            settings=UrunSTTService.Settings(model=STT_MODEL),
+        )
+        llm = OpenAILLMService(
+            api_key=TEST_KEY,
+            base_url="http://inference.urun.sh:443/v1",
+            settings=OpenAILLMService.Settings(model=LLM_MODEL),
+        )
+        tts = UrunTTSService(
+            api_key=TEST_KEY,
+            base_url="http://inference.urun.sh:443/v1",
+            settings=UrunTTSService.Settings(model=TTS_MODEL),
+        )
+        context = LLMContext()
+        user_agg = LLMUserAggregator(context)
+        assistant_agg = LLMAssistantAggregator(context)
+        pipeline = Pipeline(
+            [_Passthrough(), stt, user_agg, llm, tts, _Passthrough(), assistant_agg]
+        )
+        before_links = _links(pipeline)
+        with pytest.raises(UrunColocationError, match="not the halves of one"):
+            UrunColocated(pipeline)
+        assert _links(pipeline) == before_links
+
+    def test_user_mute_strategies_refuse(self):
+        # Muting has no surface on the colocated wire: the session keeps
+        # hearing the audio while the transcripts are suppressed, so a
+        # pipeline that asks for muting is refused, not half-honored.
+        pipeline, *_ = _build_voice_pipeline(
+            host_base="inference.urun.sh:443",
+            mute_strategies=[AlwaysUserMuteStrategy()],
+        )
+        before_links = _links(pipeline)
+        with pytest.raises(UrunColocationError, match="user mute strategies"):
+            UrunColocated(pipeline)
+        assert _links(pipeline) == before_links
+
+    def test_realtime_mode_opt_out_refuses(self):
+        # An explicit realtime_service_mode=False disables the very
+        # handoff the colocated session relies on; Pipecat would raise
+        # at StartFrame on the realtime announcement — outside the
+        # application's try/except — so the wrap refuses instead.
+        pipeline, *_ = _build_voice_pipeline(
+            host_base="inference.urun.sh:443", realtime_service_mode=False
+        )
+        before_links = _links(pipeline)
+        with pytest.raises(UrunColocationError, match="realtime service mode"):
+            UrunColocated(pipeline)
+        assert _links(pipeline) == before_links
+
+    def test_an_http_sessions_url_override_refuses(self):
+        # The session surface dials WebSocket: an http(s) URL — the
+        # chat lane's base, copy-pasted — is a wrap-time refusal, not
+        # an obscure upgrade error when the pipeline runs.
+        pipeline, *_ = _build_voice_pipeline(host_base="inference.urun.sh:443")
+        before_links = _links(pipeline)
+        with pytest.raises(UrunColocationError, match="not a WebSocket URL"):
+            UrunColocated(pipeline, sessions_url="https://inference.urun.sh/v1/live/sessions")
+        assert _links(pipeline) == before_links
+
+    def test_junk_sessions_url_override_refuses(self):
+        pipeline, *_ = _build_voice_pipeline(host_base="inference.urun.sh:443")
+        with pytest.raises(UrunColocationError, match="not a WebSocket URL"):
+            UrunColocated(pipeline, sessions_url="inference.urun.sh:443")
 
     def test_post_wrap_mutation_fails_the_guard_loudly(self):
         pipeline, *_ = _build_voice_pipeline(host_base="inference.urun.sh:443")
@@ -742,6 +872,23 @@ class TestSessionWire:
         assert [f.audio for f in audio_out] == [reply_pcm]
         assert (audio_out[0].sample_rate, audio_out[0].num_channels) == (24000, 1)
 
+        # The reply's speech bookends the audio: TTSStartedFrame before
+        # the first TTSAudioRawFrame (the transport starts playout on
+        # it) and TTSStoppedFrame after the response closes (the
+        # transport flushes its trailing chunks on it) — the pair a
+        # bare STT never emits, without which a reply's last audio
+        # never reaches the user.
+        assert sum(isinstance(f, TTSStartedFrame) for f in down) == 1
+        assert sum(isinstance(f, TTSStoppedFrame) for f in down) == 1
+        started_at = next(i for i, f in enumerate(down) if isinstance(f, TTSStartedFrame))
+        first_audio_at = next(i for i, f in enumerate(down) if isinstance(f, TTSAudioRawFrame))
+        response_end_at = next(
+            i for i, f in enumerate(down) if isinstance(f, LLMFullResponseEndFrame)
+        )
+        stopped_at = next(i for i, f in enumerate(down) if isinstance(f, TTSStoppedFrame))
+        assert started_at < first_audio_at
+        assert stopped_at > response_end_at
+
         # A clean run surfaces no error upstream.
         assert not any(isinstance(f, ErrorFrame) for f in up)
 
@@ -751,19 +898,39 @@ class TestSessionWire:
         # The server delays its session.started; the client's first
         # audio chunks arrive before it. They must be held back — the
         # hosted surface drops pre-start audio — and released in order
-        # once the session confirms.
+        # once the session confirms. The first append is slowed so the
+        # third chunk lands while the backlog is still draining: it
+        # must queue behind the backlog, not jump straight onto the
+        # socket and speak ahead of the user's own earlier words.
         live_server.start_delay = 0.3
         audio_a = _tone(0.05, amplitude=2000)
-        audio_b = _tone(0.05, amplitude=2000)
+        audio_b = _tone(0.05, amplitude=4000)
+        audio_c = _tone(0.05, amplitude=6000)
         session = UrunColocatedSession(
             api_key=TEST_KEY, sessions_url=live_server.url, dial=DIAL
         )
+        original_ws_send = session._ws_send
+        first_append = True
+
+        async def slow_first_append(message: dict):
+            nonlocal first_append
+            if first_append and message.get("type") == "session.input_audio.append":
+                first_append = False
+                await asyncio.sleep(0.3)
+            return await original_ws_send(message)
+
+        monkeypatch.setattr(session, "_ws_send", slow_first_append)
 
         await run_test(
             session,
             frames_to_send=[
                 InputAudioRawFrame(audio=audio_a, sample_rate=SAMPLE_RATE, num_channels=1),
                 InputAudioRawFrame(audio=audio_b, sample_rate=SAMPLE_RATE, num_channels=1),
+                # The chunk below lands at ~0.5 s: the session confirmed
+                # at ~0.3 s, but the backlog's first append is held
+                # until ~0.6 s, so this chunk arrives mid-drain.
+                SleepFrame(sleep=0.5),
+                InputAudioRawFrame(audio=audio_c, sample_rate=SAMPLE_RATE, num_channels=1),
                 SleepFrame(sleep=0.5),
             ],
             pipeline_params=PipelineParams(audio_in_sample_rate=SAMPLE_RATE),
@@ -772,7 +939,34 @@ class TestSessionWire:
         )
 
         assert live_server.pre_start_audio == []
-        assert live_server.appended_audio == [audio_a, audio_b]
+        assert live_server.appended_audio == [audio_a, audio_b, audio_c]
+
+    async def test_idle_silence_goes_out_as_session_audio(self, live_server):
+        # The parent's keepalive would write raw PCM bytes straight onto
+        # a JSON wire; this session's silence travels the same way
+        # speech does — a session.input_audio.append of resampled
+        # zeros — and only after the session confirmed, so no keepalive
+        # ever lands in the pre-start window the hosted surface drops.
+        session = UrunColocatedSession(
+            api_key=TEST_KEY,
+            sessions_url=live_server.url,
+            dial=DIAL,
+            keepalive_timeout=0.05,
+            keepalive_interval=0.02,
+        )
+
+        down, up = await run_test(
+            session,
+            frames_to_send=[SleepFrame(sleep=0.8)],
+            pipeline_params=PipelineParams(audio_in_sample_rate=SAMPLE_RATE),
+            send_end_frame=True,
+            start_timeout=5.0,
+        )
+
+        silences = [c for c in live_server.appended_audio if c and set(c) == {0}]
+        assert silences
+        assert live_server.pre_start_audio == []
+        assert not any(isinstance(f, ErrorFrame) for f in up)
 
     async def test_a_session_that_never_confirms_fails_loudly(self, live_server, monkeypatch):
         # Ten seconds of speech banked against a dead session is a
@@ -797,6 +991,40 @@ class TestSessionWire:
             start_timeout=5.0,
         )
         assert any("held back" in e.error and "never confirmed" in e.error for e in errors)
+        # The failure is terminal, not a growing backlog: the session is
+        # torn down and unusable, and the banked speech is dropped with
+        # it rather than silently shipped to a late-confirming zombie.
+        assert not session.is_usable
+        assert session._pending_audio_bytes == 0
+
+    async def test_a_session_that_never_confirms_times_out(self, live_server, monkeypatch):
+        # The cap only fires when speech keeps arriving; a session that
+        # never confirms at all fails on its own clock instead. The
+        # deadline arms when the session.start leaves and fails the
+        # session if no session.started lands within the window — dead,
+        # not slow — dropping the speech held against it.
+        monkeypatch.setattr("urun_pipecat.colocated._STARTUP_CONFIRM_TIMEOUT", 0.3)
+        live_server.stall_start = True
+        session = UrunColocatedSession(
+            api_key=TEST_KEY, sessions_url=live_server.url, dial=DIAL
+        )
+        errors = _capture_pushed_error_frames(session, monkeypatch)
+        chunk = b"\x02\x00" * CHUNK_SAMPLES
+        await run_test(
+            session,
+            frames_to_send=[
+                InputAudioRawFrame(audio=chunk, sample_rate=SAMPLE_RATE, num_channels=1),
+                InputAudioRawFrame(audio=chunk, sample_rate=SAMPLE_RATE, num_channels=1),
+                SleepFrame(sleep=1.0),
+            ],
+            pipeline_params=PipelineParams(audio_in_sample_rate=SAMPLE_RATE),
+            send_end_frame=True,
+            start_timeout=5.0,
+        )
+
+        assert any("session.started" in e.error and "dead, not slow" in e.error for e in errors)
+        assert not session.is_usable
+        assert session._pending_audio_bytes == 0
 
     async def test_typed_error_fails_the_session(self, live_server, monkeypatch):
         # A typed error event is terminal on this wire — there is no
@@ -825,6 +1053,33 @@ class TestSessionWire:
         # The receive loop is gone and the session marked unusable: a
         # terminal error must not leave a half-alive service behind.
         assert not session.is_usable
+
+    async def test_a_silent_socket_close_fails_the_session(self, live_server, monkeypatch):
+        # The parent's receive loop treats a cleanly-closed socket with
+        # no session.closed ack as a non-event; on this wire it is
+        # indistinguishable from a dead backend — the app would wait on
+        # a session that will never speak again — so the session fails
+        # itself terminally: one error naming the missing ack.
+        live_server.silent_close_after_start = True
+        session = UrunColocatedSession(
+            api_key=TEST_KEY, sessions_url=live_server.url, dial=DIAL
+        )
+        errors = _capture_pushed_error_frames(session, monkeypatch)
+
+        await run_test(
+            session,
+            frames_to_send=[SleepFrame(sleep=0.5)],
+            pipeline_params=PipelineParams(audio_in_sample_rate=SAMPLE_RATE),
+            send_end_frame=True,
+            start_timeout=5.0,
+        )
+
+        assert any("session.closed" in e.error for e in errors)
+        assert not session.is_usable
+        # The client never sent its graceful close — the server went
+        # dark first — and the stop after the failure has no session
+        # left to close.
+        assert live_server.closes == 0
 
     async def test_unexpected_close_reason_surfaces_as_an_error(
         self, live_server, monkeypatch
@@ -951,6 +1206,56 @@ class TestWrappedPipeline:
         assert not any(isinstance(f, ErrorFrame) for f in up)
         assert len(live_server.upgrades) == 1
 
+    async def test_a_burst_reply_lands_after_the_user_turn_it_answers(self, live_server):
+        # The hosted surface streams a turn's events back-to-back — no
+        # pacing between the transcript, the reply, and the usage beat —
+        # so the reply can beat the user aggregator's own VAD-clock
+        # commit. The session answers that by announcing itself as a
+        # realtime LLM service, which makes the assistant aggregator
+        # hand the user turn's commit to its response frames: the user's
+        # message lands in the context first, however fast the reply
+        # arrives. Without the announcement this exact burst writes the
+        # assistant's reply before the user's own words.
+        speech = _tone(0.4)
+        reply_pcm = bytes([0x22]) * 960
+        live_server.turns = [
+            ScriptedTurn(
+                input_deltas=["Hello", " there"],
+                output_deltas=["Hi", " there!"],
+                output_audio=[reply_pcm],
+            )
+        ]
+        live_server.trigger_bytes = len(speech)
+
+        pipeline, _, _, _, context, user_agg, assistant_agg = _build_voice_pipeline(
+            host_base=live_server.host
+        )
+        wrapped = UrunColocated(pipeline)
+
+        frames = [
+            InputAudioRawFrame(audio=chunk, sample_rate=SAMPLE_RATE, num_channels=1)
+            for chunk in _chunks(speech)
+        ]
+        await run_test(
+            wrapped,
+            frames_to_send=[*frames, SleepFrame(sleep=2.0)],
+            pipeline_params=PipelineParams(audio_in_sample_rate=SAMPLE_RATE),
+            send_end_frame=True,
+            start_timeout=5.0,
+        )
+
+        texts = [
+            (m.get("role"), m.get("content"))
+            for m in context.messages
+            if isinstance(m, dict) and m.get("role") in ("user", "assistant")
+        ]
+        assert texts == [("user", "Hello there"), ("assistant", "Hi there!")]
+        # The announcement flipped the pair into realtime mode — the
+        # handoff above is what these flags gate in Pipecat — on both
+        # halves of the same pair the wrap reused.
+        assert user_agg._realtime_service_mode is True
+        assert assistant_agg._realtime_service_mode is True
+
 
 def _worker_pipeline(worker) -> Pipeline:
     """The application pipeline the worker runs.
@@ -974,6 +1279,23 @@ def _capture_warnings() -> Iterator[list[str]]:
 
 class TestExamplePattern:
     """The shipped example's wrap-and-fallback pattern, as spec in code."""
+
+    @pytest.fixture(autouse=True)
+    def _hermetic_env(self, monkeypatch):
+        # The example's config reads the URUN_* environment; a
+        # developer's shell must not leak into what these tests assert
+        # (a shell URUN_TTS_MODEL would silently change which pipeline
+        # the "canonical trio" test builds, or make the rejection test
+        # reject for the wrong reason).
+        for name in (
+            "URUN_API_KEY",
+            "URUN_MODEL",
+            "URUN_STT_MODEL",
+            "URUN_TTS_MODEL",
+            "URUN_BASE_URL",
+            "URUN_STT_BASE_URL",
+        ):
+            monkeypatch.delenv(name, raising=False)
 
     def test_colocated_example_wraps_the_canonical_trio(self, monkeypatch):
         monkeypatch.setenv("URUN_API_KEY", "urun_sk_dummy")

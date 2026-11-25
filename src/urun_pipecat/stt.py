@@ -13,12 +13,14 @@ commit-driven: the server finalizes a turn only when the client
 commits, so uncommitted interim text is not durable across boundaries.
 """
 
+import asyncio
 import os
+import time
 from collections import deque
 from typing import Any, Literal
 from urllib.parse import quote
 
-from pipecat.frames.frames import EndFrame
+from pipecat.frames.frames import EndFrame, ErrorFrame
 from pipecat.services.openai.stt import OpenAIRealtimeSTTService, OpenAIRealtimeSTTSettings
 from pipecat.services.settings import STTSettings
 from pipecat.transcriptions.language import Language
@@ -31,10 +33,34 @@ DEFAULT_URUN_STT_MODEL = "nemotron-3.5-asr:fp16"
 """Default STT model id (the shared nemotron ASR card)."""
 
 _PENDING_AUDIO_MAX_BYTES = 60 * 24_000 * 2
-"""Held-back audio cap while the session is not configured: 60 s of
-16-bit mono PCM at the session's 24 kHz rate. The queue exists to bridge
-the session-configuration window; this much backlog means the session
-is dead, and the service fails loudly instead of discarding speech."""
+"""Held-back audio cap while the session is not configured, in bytes.
+The queue holds the audio at the rate the parent pipeline delivers it,
+which is the session's 24 kHz on the Pipecat versions that resample
+upstream of the service, and the pipeline's input rate on versions that
+resample inside the parent's send (the package's 1.11 floor) — so the
+same byte ceiling spans more or less real time depending on the
+pipeline's rate. The queue exists to bridge the session-configuration
+window; this much backlog means the session is dead, and the service
+fails loudly instead of discarding speech."""
+
+_INPUT_END_DRAIN_TIMEOUT = 2.0
+"""Seconds the input-end shutdown waits for a late session configuration
+to flush held-back audio. Ends either in a clean commit or, past the
+wait, in a loud failure naming what was dropped: the queue exists to
+bridge a sub-second configuration window, so this only trips when the
+session is truly dead."""
+
+
+class _PendingAudioOverflowError(RuntimeError):
+    """Held-back audio passed its cap while the session was still dead.
+
+    Internal marker, not a new contract: it raises exactly like the
+    ``RuntimeError`` it always was, but ``push_error`` can tell it apart
+    from a transport failure — the parent reports it from the frame
+    task's context, possibly while the drain is awaiting its own send,
+    and it is by construction not a drain-step failure: the drain sends
+    through the parent, never through the held-back path that raises it.
+    """
 
 
 def _is_blank_model(value: object) -> bool:
@@ -109,7 +135,11 @@ class UrunSTTService(OpenAIRealtimeSTTService):
       ``session.update`` locks the session into a plain realtime
       session, and the transcription-typed update is then refused — no
       transcripts, ever. Audio arriving before ``session.updated`` is
-      queued and flushed in order once the session is ready.
+      queued and flushed in order once the session is ready. A flush
+      step whose send fails keeps its entry queued — the parent
+      reports transport failures through ``push_error`` and returns
+      without raising — so a reconnect re-runs the flush on the new
+      session, and input end still fails loudly if nothing recovers.
     - Commits at every utterance boundary, because finals are
       commit-driven: the server finalizes a turn's transcript only when
       the client commits, and uncommitted interim text is not durable
@@ -121,6 +151,10 @@ class UrunSTTService(OpenAIRealtimeSTTService):
       may not be observed by the pipeline — a pipeline that must observe
       its trailing final should end input on a VAD-stop boundary. A
       cancelled pipeline (``CancelFrame``) abandons its turn: no commit.
+      A boundary commit that fires while audio is still held back is
+      deferred behind it, so every turn keeps its own boundary — and if
+      the session never configures, input end fails loudly instead of
+      silently dropping held-back speech.
     """
 
     Settings = OpenAIRealtimeSTTSettings
@@ -184,11 +218,18 @@ class UrunSTTService(OpenAIRealtimeSTTService):
 
         # Held-back audio and deferred boundary state. Set before the
         # parent's __init__ so no parent path can run against missing
-        # attributes.
-        self._pending_audio: deque[bytes] = deque()
+        # attributes. A ``None`` queue entry is a deferred boundary
+        # commit, so each early VAD stop keeps its own turn.
+        self._pending_audio: deque[bytes | None] = deque()
         self._pending_audio_bytes = 0
         self._uncommitted_audio = False
-        self._commit_after_ready = False
+        self._pending_overflow = False
+        # Set by ``push_error`` — the parent's transport code reports
+        # send failures through it and returns without raising — and
+        # read by the held-back-audio drain after each step, so a step
+        # that failed keeps its entry queued instead of being popped as
+        # delivered.
+        self._drain_step_failed = False
 
         super().__init__(
             api_key=resolved_api_key,
@@ -272,6 +313,40 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         _strip_transcription_model(message)
         await super()._ws_send(message)
 
+    async def push_error(self, error_msg: str, **kwargs):
+        """Flag the transport failure the drain must not treat as delivery.
+
+        Both supported Pipecat versions report a failed websocket send
+        through this hook, inline with the failing send, and return
+        without raising, so a completed ``_send_audio``/
+        ``_commit_audio_buffer`` call is not proof the bytes reached the
+        server. The held-back-audio drain clears the flag before its
+        first step and checks it after every one, so a step that failed
+        keeps its entry queued. Errors pushed outside a drain set the
+        flag harmlessly; the next drain re-arms it.
+
+        The flag must not blame a step for an error that is not its
+        own. While the drain awaits its send, the frame task can trip
+        the held-back cap, and the parent reports that exception
+        through this same hook from the frame task's context — where a
+        false flag would re-send the step's delivered bytes as
+        duplicate speech and leave the overflow latch set, wedging a
+        healthy session until a reconnect. That error is by
+        construction not a drain-step failure — the drain sends
+        through the parent, never through the held-back path that
+        raises it — so it is recognized by class and skipped for the
+        flag, while still flowing to the parent's error channel
+        unchanged.
+
+        Args:
+            error_msg: The error message, as the parent passes it.
+            **kwargs: Parent-specific context (exception, category, ...),
+                forwarded unchanged.
+        """
+        if not isinstance(kwargs.get("exception"), _PendingAudioOverflowError):
+            self._drain_step_failed = True
+        await super().push_error(error_msg, **kwargs)
+
     async def _send_audio(self, audio: bytes):
         """Hold audio back until the session is configured, in order.
 
@@ -284,27 +359,42 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         ``_handle_session_updated`` drain it.
 
         Args:
-            audio: Raw audio bytes at 24 kHz.
+            audio: Raw audio bytes at the rate the parent pipeline
+                delivers them: the session's 24 kHz on the Pipecat
+                versions that resample upstream of the service, the
+                pipeline's input rate on the versions that resample
+                inside the parent's send (the package's 1.11 floor).
 
         Raises:
-            RuntimeError: If the queue grows past
+            _PendingAudioOverflowError: A ``RuntimeError`` — held-back
+                audio has passed — or would pass —
                 ``_PENDING_AUDIO_MAX_BYTES`` while the session is still
                 not configured — the session is dead, and failing loudly
-                beats silently discarding speech.
+                beats silently discarding speech. The chunk is not
+                retained, and a latch keeps every further frame raising
+                the same error — even one that would fit — until the
+                queue drains, so continued input cannot grow the backlog
+                past the cap. Raised as its own subclass so
+                ``push_error`` can tell the frame task's cap failures
+                apart from the transport failures the drain must answer
+                for.
         """
         if not audio:
             return
         self._uncommitted_audio = True
         if not self._session_ready or self._pending_audio:
+            if self._pending_overflow or (
+                self._pending_audio_bytes + len(audio) > _PENDING_AUDIO_MAX_BYTES
+            ):
+                self._pending_overflow = True
+                raise _PendingAudioOverflowError(
+                    "uRun transcription session did not become ready; held-back "
+                    f"audio passed the {_PENDING_AUDIO_MAX_BYTES}-byte cap and more "
+                    "speech kept arriving. Failing instead of silently discarding "
+                    "speech. Check the realtime endpoint and API key."
+                )
             self._pending_audio.append(audio)
             self._pending_audio_bytes += len(audio)
-            if self._pending_audio_bytes > _PENDING_AUDIO_MAX_BYTES:
-                raise RuntimeError(
-                    "uRun transcription session did not become ready while "
-                    f"{self._pending_audio_bytes} bytes of audio were held back "
-                    f"(over {_PENDING_AUDIO_MAX_BYTES}); failing instead of silently "
-                    "discarding speech. Check the realtime endpoint and API key."
-                )
             return
         await super()._send_audio(audio)
 
@@ -314,12 +404,14 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         The server finalizes a turn only on a client commit, and a commit
         that outruns held-back audio would finalize nothing: the speech
         is still client-side. If the session is not configured yet, or
-        the queue has not drained, remember the boundary and let the
-        flush fire the commit, so a turn that started before the session
-        was configured still ends at its own boundary.
+        the queue has not drained, queue a ``None`` boundary marker and
+        let the flush commit after the audio it closes, so every turn
+        that started before the session was configured ends at its own
+        boundary — two early VAD stops stay two turns, not one merged
+        final.
         """
         if not self._session_ready or self._pending_audio:
-            self._commit_after_ready = True
+            self._pending_audio.append(None)
             return
         self._uncommitted_audio = False
         await super()._commit_audio_buffer()
@@ -328,22 +420,54 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         """Mark the session ready and drain the held-back audio, in order.
 
         Each queued chunk is appended ahead of any live audio (the gate
-        holds new appends behind the queue until it is empty), then a
-        boundary commit deferred by an early VAD stop fires, so the
-        turn ends with every byte of its speech committed.
+        holds new appends behind the queue until it is empty), and each
+        ``None`` boundary marker commits right after the audio it
+        closes, so every turn ends with every byte of its speech
+        committed — and turns never merge. An entry leaves the queue
+        only once its send or commit has completed — it is peeked, not
+        popped, while in flight — so everything that keys off the queue
+        sees the truth: an input end that lands mid-flush waits for the
+        in-flight step instead of tearing down under it, and live audio
+        queues behind it in order rather than racing it.
+
+        A completed step is not proof of delivery: both supported
+        Pipecat versions report a failed websocket send through
+        ``push_error`` and return without raising, so the drain checks
+        the flag after every step and stops at the first failure,
+        leaving the failed entry — and everything queued behind it —
+        queued. The flag skips the held-back cap error (see
+        ``push_error``): a frame task tripping the cap mid-drain cannot
+        fail a step whose bytes went out. Every reconnect re-sends
+        ``session.update``, whose
+        ``session.updated`` reply re-runs this drain, so a recovered
+        session delivers the queue on its own; a session that never
+        recovers leaves the queue to the input-end failure, which
+        reports the drop loudly. A queue that drains also clears the
+        overflow latch: the session works again, and only a session
+        that dies anew can trip the cap anew.
 
         Args:
             evt: The session updated event from the server.
         """
         await super()._handle_session_updated(evt)
+        self._drain_step_failed = False
         while self._pending_audio:
-            chunk = self._pending_audio.popleft()
-            self._pending_audio_bytes -= len(chunk)
+            chunk = self._pending_audio[0]
+            if chunk is None:
+                await super()._commit_audio_buffer()
+                if self._drain_step_failed:
+                    return
+                self._uncommitted_audio = any(
+                    c is not None for c in self._pending_audio
+                )
+                self._pending_audio.popleft()
+                continue
             await super()._send_audio(chunk)
-        if self._commit_after_ready:
-            self._commit_after_ready = False
-            self._uncommitted_audio = False
-            await super()._commit_audio_buffer()
+            if self._drain_step_failed:
+                return
+            self._pending_audio.popleft()
+            self._pending_audio_bytes -= len(chunk)
+        self._pending_overflow = False
 
     async def stop(self, frame: EndFrame):
         """Commit trailing speech at input end, then tear down.
@@ -358,10 +482,65 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         Cancellation (``CancelFrame``) does not commit: a cancelled
         pipeline abandons its turn.
 
+        Speech still held back at input end — the session never
+        configured — gets a short bounded window to flush and commit
+        (``_INPUT_END_DRAIN_TIMEOUT``); past the window the teardown
+        still runs, but the service then fails loudly rather than
+        dropping held-back speech in silence: pipelines log and drop
+        errors raised out of ``stop``, so the failure also surfaces as
+        an ErrorFrame pushed before the teardown — where the pipeline
+        observes it — on top of the raise for direct callers. The
+        frame is not fatal: the pipeline tears down normally after it.
+
         Args:
             frame: The end frame triggering service shutdown.
+
+        Raises:
+            RuntimeError: If the drain window expired with audio still
+                held back — the session never configured, so the
+                held-back speech was dropped, loudly. An ErrorFrame
+                carrying the same message is pushed first, so a
+                pipeline sees the drop even though it swallows the
+                raise.
         """
+        failure = await self._flush_held_back_audio_at_input_end()
         if self._session_ready and not self._pending_audio and self._uncommitted_audio:
             self._uncommitted_audio = False
             await super()._commit_audio_buffer()
+        if failure is not None:
+            # Before the parent teardown: once it starts, sends and
+            # pushes are dropped. Not fatal — a cancelled pipeline
+            # still tears down cleanly after observing the drop.
+            await self.push_error_frame(ErrorFrame(error=failure))
         await super().stop(frame)
+        if failure is not None:
+            raise RuntimeError(failure)
+
+    async def _flush_held_back_audio_at_input_end(self) -> str | None:
+        """Wait, bounded, for a late session configuration to flush the queue.
+
+        The session-configuration window the queue bridges is
+        sub-second; input end gives it one last chance — poll until the
+        queue drains (``session.updated`` flushes and commits it on its
+        own) or the window expires.
+
+        Returns:
+            A failure message when the window expired with audio still
+            held back — the speech cannot be delivered anymore — or
+            ``None`` when nothing was held back or it all flushed.
+
+        """
+        if not (self._uncommitted_audio or self._pending_audio):
+            return None
+        deadline = time.monotonic() + _INPUT_END_DRAIN_TIMEOUT
+        while (not self._session_ready or self._pending_audio) and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        if not self._session_ready or self._pending_audio:
+            deferred = sum(1 for c in self._pending_audio if c is None)
+            return (
+                "uRun transcription session did not become ready before input "
+                f"ended; dropping {self._pending_audio_bytes} bytes of held-back "
+                f"speech and {deferred} deferred utterance boundaries instead of "
+                "closing in silence. Check the realtime endpoint and API key."
+            )
+        return None

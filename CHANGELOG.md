@@ -51,10 +51,21 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     boundaries. If the session never configures, input end gives it a
     short bounded window to flush held-back speech and then fails
     loudly, instead of silently dropping it at teardown.
-- `examples/foundational.py`: a single-file Daily voice pipeline (Silero VAD,
-  uRun LLM, `UrunSTTService`, and `UrunTTSService`). STT runs over uRun's
-  realtime transcription session, not yet deployed on the hosted endpoint;
-  the example documents that transcription fails until the lane lands.
+- `urun_pipecat.examples.foundational`: a single-file Daily voice pipeline
+  (Silero VAD, uRun LLM, `UrunSTTService`, and `UrunTTSService`), with the
+  chat/speech base URL, the realtime base URL, and every model selectable
+  through environment variables.
+- `urun_pipecat.examples.recorded`: the same pipeline over a recording — the
+  input WAV is spoken into the pipeline at real time, so VAD boundaries,
+  commits, tool round trips, and interruptions behave exactly as they would
+  live — and the bot's speech is written back as a WAV, no room or microphone
+  needed. A deterministic offline test runs the full cascade against local
+  fakes of all three lanes; a separate env-gated seam (`URUN_E2E_DEV=1`)
+  runs the identical flow against a real deployment, never in CI.
+- The examples ship inside the package
+  (`python -m urun_pipecat.examples.<name>`); running them takes the
+  `example` extra — `pip install "urun-pipecat[example]"` — which pulls in
+  the Daily and Silero dependencies the package itself does not.
 - Package skeleton (`pyproject.toml`, `src/` layout, `py.typed`), README,
   tests, and GitHub Actions CI (ruff + pytest on Python 3.11–3.13).
 

@@ -36,7 +36,7 @@ External contributors should start with [CONTRIBUTING.md](CONTRIBUTING.md).
   ```sh
   uv venv --clear .venv
   uv pip install --python .venv/bin/python -e ".[dev,example]"
-  .venv/bin/ruff check src tests examples
+  .venv/bin/ruff check src tests
   PYTHONPATH=src:. .venv/bin/python -m pytest tests/ -v
   ```
 

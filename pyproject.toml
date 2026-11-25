@@ -39,7 +39,8 @@ dev = [
     "aiohttp>=3.10",
     "ruff>=0.8",
 ]
-# The foundational example needs these Pipecat extras.
+# Both shipped examples need these Pipecat extras: `daily` for the
+# foundational room pipeline, `silero` for the VAD both examples use.
 example = [
     "pipecat-ai[daily,silero]>=1.11.0,<2.0",
 ]
@@ -59,7 +60,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
-src = ["src", "tests", "examples"]
+src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP"]

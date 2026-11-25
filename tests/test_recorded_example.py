@@ -361,8 +361,8 @@ class TestRecordedCascade:
         assert "urun_sk_wrong" not in str(raised.value)
 
 
-LIVE_BASE_URL = "https://hub.sea2.dev.cloud.urun.sh/v1"
-LIVE_STT_BASE_URL = "wss://hub.sea2.dev.cloud.urun.sh/v1/realtime"
+LIVE_BASE_URL = "https://inference.urun.sh/v1"
+LIVE_STT_BASE_URL = "wss://inference.urun.sh/v1/realtime"
 
 
 @pytest.mark.skipif(

@@ -92,7 +92,9 @@ async def _await_flush_hook(
         await asyncio.gather(hook_wait, flush, return_exceptions=True)
 
 
-async def _connect_via_override(service: UrunSTTService, monkeypatch) -> tuple:
+async def _connect_via_override(
+    service: UrunSTTService, monkeypatch, uri: str = PARENT_URI
+) -> tuple:
     """Call the overridden ``_websocket_connect`` as the parent does.
 
     Patches the parent method (where ``super()`` resolves) to record the
@@ -107,11 +109,11 @@ async def _connect_via_override(service: UrunSTTService, monkeypatch) -> tuple:
 
     monkeypatch.setattr(WebsocketService, "_websocket_connect", fake_connect)
     await service._websocket_connect(
-        uri=PARENT_URI,
+        uri=uri,
         additional_headers={"Authorization": "Bearer urun_sk_x"},
     )
-    ((uri, kwargs),) = calls
-    return uri, kwargs
+    ((call_uri, kwargs),) = calls
+    return call_uri, kwargs
 
 
 async def _session_update_audio_input(service: UrunSTTService, monkeypatch) -> dict:
@@ -233,6 +235,51 @@ class TestWebsocketUrl:
         uri, _ = await _connect_via_override(service, monkeypatch)
 
         assert uri == f"{PARENT_URI}&model=other-asr%3Afp16"
+
+    async def test_parent_uri_without_intent_still_dials_the_transcription_lane(self, monkeypatch):
+        # The parent's spelling of the URL is its implementation detail: if a
+        # future pipecat-ai drops (or renames) the intent parameter, the dial
+        # must still carry the parameters the hub validates at admission.
+        service = UrunSTTService(api_key="urun_sk_x")
+
+        bare = URUN_REALTIME_URL
+        uri, _ = await _connect_via_override(service, monkeypatch, uri=bare)
+
+        assert uri == f"{bare}?intent=transcription&model=nemotron-3.5-asr%3Afp16"
+
+    async def test_stale_model_and_intent_params_are_replaced_not_duplicated(self, monkeypatch):
+        # A parent URI that already carries a model (or a foreign intent)
+        # must not produce a doubled or ambiguous query: the service's
+        # settings own both parameters, and unrelated parameters pass
+        # through untouched.
+        service = UrunSTTService(api_key="urun_sk_x")
+
+        uri, _ = await _connect_via_override(
+            service,
+            monkeypatch,
+            uri=f"{URUN_REALTIME_URL}?intent=translation&model=stale-asr%3Afp16&trace=1",
+        )
+
+        query = parse_qs(urlparse(uri).query)
+        assert query["intent"] == ["transcription"]
+        assert query["model"] == [DEFAULT_URUN_STT_MODEL]
+        assert query["trace"] == ["1"]
+
+    async def test_unrelated_param_values_pass_through_byte_for_byte(self, monkeypatch):
+        # An opaque value — e.g. a non-UTF-8 percent-octet — must survive
+        # verbatim: the override filters and rebinds model/intent but never
+        # decodes and re-encodes unrelated fields.
+        service = UrunSTTService(api_key="urun_sk_x")
+
+        uri, _ = await _connect_via_override(
+            service,
+            monkeypatch,
+            uri=f"{URUN_REALTIME_URL}?intent=transcription&trace=%FF&sid=%C3%A9",
+        )
+
+        assert "trace=%FF" in uri
+        assert "sid=%C3%A9" in uri
+        assert "intent=transcription&model=nemotron-3.5-asr%3Afp16" in uri
 
     @pytest.mark.parametrize("blank_model", [None, "", "   "])
     async def test_empty_current_model_raises_at_connect(self, monkeypatch, blank_model):

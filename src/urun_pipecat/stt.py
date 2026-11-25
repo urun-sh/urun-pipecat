@@ -18,7 +18,7 @@ import os
 import time
 from collections import deque
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
 from pipecat.frames.frames import EndFrame, ErrorFrame
 from pipecat.services.openai.stt import OpenAIRealtimeSTTService, OpenAIRealtimeSTTSettings
@@ -239,16 +239,21 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         )
 
     async def _websocket_connect(self, uri: str, **kwargs):
-        """Connect, appending the model id to the URL.
+        """Connect, rebinding the dial's model and intent on the URL.
 
         uRun binds the transcription session to its model at WebSocket
-        upgrade time, so the model id must be on the URL, not only in the
-        ``session.update`` the parent sends. Read from the current
-        settings so a settings update that changes the model reconnects
-        to the right URL.
+        upgrade time and requires the upgrade request to carry both the
+        model and ``intent=transcription`` — the admission-time assertion
+        that the dial opens a transcription lane. The parent builds the
+        query from ``base_url``; this override rebuilds it deterministically:
+        the parameters the hub validates (``model`` and ``intent``) are
+        dropped from the parent's spelling and re-appended from this
+        service's settings, and any other parameters pass through
+        unchanged. Rebuilding rather than appending keeps the dial correct
+        even when the parent changes how it spells the URL.
 
         Args:
-            uri: The websocket URI the parent builds
+            uri: The websocket URI the parent builds from ``base_url``
                 (``<base_url>?intent=transcription``).
             **kwargs: Additional arguments passed to the parent's
                 ``_websocket_connect`` (e.g. the Authorization header).
@@ -262,7 +267,28 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         model = self._settings.model
         if _is_blank_model(model):
             raise ValueError("UrunSTTService needs a model id to connect; settings.model is empty")
-        return await super()._websocket_connect(f"{uri}&model={quote(model, safe='')}", **kwargs)
+        parts = urlsplit(uri)
+        # The hub validates ``model`` and ``intent`` at admission and this
+        # service owns both, so they are dropped from the parent's spelling
+        # and re-appended from its settings. Unrelated fields pass through
+        # in their ORIGINAL encoded form — never decoded and re-encoded —
+        # so an opaque value (e.g. a non-UTF-8 percent-octet) cannot be
+        # mangled in transit.
+        kept = [
+            pair
+            for pair in parts.query.split("&")
+            if pair and unquote_plus(pair.split("=", 1)[0]) not in ("model", "intent")
+        ]
+        dial_uri = urlunsplit(
+            (
+                parts.scheme,
+                parts.netloc,
+                parts.path,
+                "&".join([*kept, "intent=transcription", f"model={quote(model, safe='')}"]),
+                parts.fragment,
+            )
+        )
+        return await super()._websocket_connect(dial_uri, **kwargs)
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
         """Apply a settings delta, reconnecting on a model change.

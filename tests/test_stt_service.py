@@ -8,8 +8,9 @@ Construction defaults and loud failures, the model-on-URL WebSocket
 override (read from current settings at connect time), the
 ``session.update`` shape (model stripped, audio gated on
 ``session.updated``, boundary commits deferred until held-back audio
-flushes), and the parent event handlers driving interim/final
-transcript frames over a recorded event sequence.
+flushes, input end draining held-back speech before teardown), and the
+parent event handlers driving interim/final transcript frames over a
+recorded event sequence.
 
 ``TestEndToEndConsumer`` drives the service against a real local
 ``websockets`` server speaking uRun's realtime transcription wire: the
@@ -28,6 +29,7 @@ from urllib.parse import parse_qs, quote, urlparse
 
 import pytest
 from pipecat.frames.frames import (
+    EndFrame,
     ErrorFrame,
     InputAudioRawFrame,
     InterimTranscriptionFrame,
@@ -49,6 +51,7 @@ from urun_pipecat import (
     URUN_REALTIME_URL,
     UrunSTTService,
 )
+from urun_pipecat.stt import _PENDING_AUDIO_MAX_BYTES
 
 PARENT_URI = f"{URUN_REALTIME_URL}?intent=transcription"
 """The URI the parent's ``_connect_websocket`` builds from ``_base_url``."""
@@ -406,6 +409,30 @@ class TestPreReadyAudioGate:
 
         assert sent == [("append", b"aa"), ("commit", None)]
 
+    async def test_two_boundaries_before_ready_keep_separate_turns(self, monkeypatch):
+        # Two VAD stops while the session is still configuring must not
+        # merge into one turn: each boundary is queued behind its own
+        # audio, and the flush commits after each, in order.
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_gate")
+        service = UrunSTTService()
+        sent = await self._capture_sends(service, monkeypatch)
+        service._session_ready = False
+
+        await service._send_audio(b"aa")
+        await service._commit_audio_buffer()
+        await service._send_audio(b"bb")
+        await service._commit_audio_buffer()
+        assert sent == []
+
+        await service._handle_session_updated({"type": "session.updated"})
+
+        assert sent == [
+            ("append", b"aa"),
+            ("commit", None),
+            ("append", b"bb"),
+            ("commit", None),
+        ]
+
     async def test_live_append_cannot_overtake_held_back_audio(self, monkeypatch):
         # The gate holds new appends behind an unflushed queue, so audio
         # reaches the server in the order it was spoken.
@@ -433,6 +460,84 @@ class TestPreReadyAudioGate:
             for _ in range(4):
                 await service._send_audio(chunk)
         assert sent == []
+
+        # The chunk that would pass the cap was never retained, and the
+        # frame processor keeps delivering frames after the error, so
+        # continued input must not grow the backlog.
+        held = service._pending_audio_bytes
+        assert held <= _PENDING_AUDIO_MAX_BYTES
+        for _ in range(3):
+            with pytest.raises(RuntimeError, match="did not become ready"):
+                await service._send_audio(chunk)
+        assert service._pending_audio_bytes == held
+
+
+class TestInputEndDrain:
+    """Input end waits, bounded, for a late session configuration.
+
+    ``EndFrame`` tears the connection down, and audio still held back
+    at that point can never reach the server. The shutdown gives a
+    late ``session.updated`` a short window to flush and commit it, and
+    fails loudly when the window expires instead of dropping speech in
+    silence.
+    """
+
+    @staticmethod
+    async def _capture_parent_stop(service: UrunSTTService, monkeypatch) -> list:
+        """Capture the parent teardown, which needs a live pipeline."""
+        stopped: list[EndFrame] = []
+
+        async def capture_stop(self, frame: EndFrame):
+            stopped.append(frame)
+
+        monkeypatch.setattr(OpenAIRealtimeSTTService, "stop", capture_stop)
+        return stopped
+
+    async def test_held_back_audio_flushes_when_the_session_configures_late(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_gate")
+        service = UrunSTTService()
+        sent = await TestPreReadyAudioGate._capture_sends(service, monkeypatch)
+        stopped = await self._capture_parent_stop(service, monkeypatch)
+        service._session_ready = False
+
+        await service._send_audio(b"aa")
+        await service._commit_audio_buffer()
+
+        # The session configures while the input-end shutdown waits.
+        async def configure_late():
+            await asyncio.sleep(0.05)
+            await service._handle_session_updated({"type": "session.updated"})
+
+        config_task = asyncio.create_task(configure_late())
+        await service.stop(EndFrame())
+        await config_task
+
+        # The held-back turn reached the server as its own committed
+        # turn, nothing was left behind, and the teardown ran last.
+        assert sent == [("append", b"aa"), ("commit", None)]
+        assert len(stopped) == 1
+        assert not service._pending_audio
+        assert not service._uncommitted_audio
+
+    async def test_dead_session_fails_loudly_at_input_end(self, monkeypatch):
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_gate")
+        monkeypatch.setattr("urun_pipecat.stt._INPUT_END_DRAIN_TIMEOUT", 0.1)
+        service = UrunSTTService()
+        sent = await TestPreReadyAudioGate._capture_sends(service, monkeypatch)
+        stopped = await self._capture_parent_stop(service, monkeypatch)
+        service._session_ready = False
+
+        await service._send_audio(b"aa")
+
+        with pytest.raises(RuntimeError, match="did not become ready"):
+            await service.stop(EndFrame())
+
+        # The teardown still ran, and the held-back speech never left.
+        assert len(stopped) == 1
+        assert sent == []
+        assert service._pending_audio_bytes == len(b"aa")
 
 
 class TestTranscriptFrames:
@@ -793,8 +898,10 @@ class TestEndToEndConsumer:
         await _wait_until(lambda: realtime_server.commits == 2)
         assert realtime_server.commits == 2
         # Final A was observed in the live pipeline; final B races the
-        # teardown and is deliberately not asserted.
-        assert [f.text for f in down if isinstance(f, TranscriptionFrame)] == ["Hello there"]
+        # teardown, so either outcome is a pass — it surfaced before the
+        # connection closed, or it did not.
+        finals = [f.text for f in down if isinstance(f, TranscriptionFrame)]
+        assert finals in (["Hello there"], ["Hello there", "Bye now"])
         assert not any(isinstance(f, ErrorFrame) for f in up)
 
     async def test_bad_key_refused_at_upgrade_surfaces_error_frame(self, realtime_server):

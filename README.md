@@ -48,7 +48,10 @@ continuously, and interim text between boundaries is not durable. The
 service holds audio back until the session is configured (appending
 before the session update would lock the session out of
 transcription), so an utterance that starts immediately after the
-pipeline starts still produces its final.
+pipeline starts still produces its final. A final committed at input
+end races the connection teardown and may not be observed without an
+error, so a pipeline that must observe every final should end input
+on a VAD-stop boundary.
 
 ```python
 from urun_pipecat import UrunSTTService

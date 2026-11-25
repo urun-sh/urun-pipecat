@@ -48,7 +48,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     while audio is still held back is deferred until it flushes, so a
     turn that starts before the session is ready still ends at its own
     boundary. Uncommitted interim text is not durable across
-    boundaries.
+    boundaries. If the session never configures, input end gives it a
+    short bounded window to flush held-back speech and then fails
+    loudly, instead of silently dropping it at teardown.
 - `examples/foundational.py`: a single-file Daily voice pipeline (Silero VAD,
   uRun LLM, `UrunSTTService`, and `UrunTTSService`). STT runs over uRun's
   realtime transcription session, not yet deployed on the hosted endpoint;

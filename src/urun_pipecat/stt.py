@@ -13,7 +13,9 @@ commit-driven: the server finalizes a turn only when the client
 commits, so uncommitted interim text is not durable across boundaries.
 """
 
+import asyncio
 import os
+import time
 from collections import deque
 from typing import Any, Literal
 from urllib.parse import quote
@@ -35,6 +37,13 @@ _PENDING_AUDIO_MAX_BYTES = 60 * 24_000 * 2
 16-bit mono PCM at the session's 24 kHz rate. The queue exists to bridge
 the session-configuration window; this much backlog means the session
 is dead, and the service fails loudly instead of discarding speech."""
+
+_INPUT_END_DRAIN_TIMEOUT = 2.0
+"""Seconds the input-end shutdown waits for a late session configuration
+to flush held-back audio. Ends either in a clean commit or, past the
+wait, in a loud failure naming what was dropped: the queue exists to
+bridge a sub-second configuration window, so this only trips when the
+session is truly dead."""
 
 
 def _is_blank_model(value: object) -> bool:
@@ -121,6 +130,10 @@ class UrunSTTService(OpenAIRealtimeSTTService):
       may not be observed by the pipeline — a pipeline that must observe
       its trailing final should end input on a VAD-stop boundary. A
       cancelled pipeline (``CancelFrame``) abandons its turn: no commit.
+      A boundary commit that fires while audio is still held back is
+      deferred behind it, so every turn keeps its own boundary — and if
+      the session never configures, input end fails loudly instead of
+      silently dropping held-back speech.
     """
 
     Settings = OpenAIRealtimeSTTSettings
@@ -184,11 +197,11 @@ class UrunSTTService(OpenAIRealtimeSTTService):
 
         # Held-back audio and deferred boundary state. Set before the
         # parent's __init__ so no parent path can run against missing
-        # attributes.
-        self._pending_audio: deque[bytes] = deque()
+        # attributes. A ``None`` queue entry is a deferred boundary
+        # commit, so each early VAD stop keeps its own turn.
+        self._pending_audio: deque[bytes | None] = deque()
         self._pending_audio_bytes = 0
         self._uncommitted_audio = False
-        self._commit_after_ready = False
 
         super().__init__(
             api_key=resolved_api_key,
@@ -287,24 +300,28 @@ class UrunSTTService(OpenAIRealtimeSTTService):
             audio: Raw audio bytes at 24 kHz.
 
         Raises:
-            RuntimeError: If the queue grows past
+            RuntimeError: If queueing the chunk would pass
                 ``_PENDING_AUDIO_MAX_BYTES`` while the session is still
                 not configured — the session is dead, and failing loudly
-                beats silently discarding speech.
+                beats silently discarding speech. The chunk is not
+                retained, so continued input cannot grow the backlog
+                past the cap: every further frame raises the same error
+                until the session is torn down.
         """
         if not audio:
             return
         self._uncommitted_audio = True
         if not self._session_ready or self._pending_audio:
+            if self._pending_audio_bytes + len(audio) > _PENDING_AUDIO_MAX_BYTES:
+                raise RuntimeError(
+                    "uRun transcription session did not become ready; holding "
+                    f"back {self._pending_audio_bytes + len(audio)} bytes of audio "
+                    f"would pass the {_PENDING_AUDIO_MAX_BYTES}-byte cap. Failing "
+                    "instead of silently discarding speech. Check the realtime "
+                    "endpoint and API key."
+                )
             self._pending_audio.append(audio)
             self._pending_audio_bytes += len(audio)
-            if self._pending_audio_bytes > _PENDING_AUDIO_MAX_BYTES:
-                raise RuntimeError(
-                    "uRun transcription session did not become ready while "
-                    f"{self._pending_audio_bytes} bytes of audio were held back "
-                    f"(over {_PENDING_AUDIO_MAX_BYTES}); failing instead of silently "
-                    "discarding speech. Check the realtime endpoint and API key."
-                )
             return
         await super()._send_audio(audio)
 
@@ -314,12 +331,14 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         The server finalizes a turn only on a client commit, and a commit
         that outruns held-back audio would finalize nothing: the speech
         is still client-side. If the session is not configured yet, or
-        the queue has not drained, remember the boundary and let the
-        flush fire the commit, so a turn that started before the session
-        was configured still ends at its own boundary.
+        the queue has not drained, queue a ``None`` boundary marker and
+        let the flush commit after the audio it closes, so every turn
+        that started before the session was configured ends at its own
+        boundary — two early VAD stops stay two turns, not one merged
+        final.
         """
         if not self._session_ready or self._pending_audio:
-            self._commit_after_ready = True
+            self._pending_audio.append(None)
             return
         self._uncommitted_audio = False
         await super()._commit_audio_buffer()
@@ -328,9 +347,10 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         """Mark the session ready and drain the held-back audio, in order.
 
         Each queued chunk is appended ahead of any live audio (the gate
-        holds new appends behind the queue until it is empty), then a
-        boundary commit deferred by an early VAD stop fires, so the
-        turn ends with every byte of its speech committed.
+        holds new appends behind the queue until it is empty), and each
+        ``None`` boundary marker commits right after the audio it
+        closes, so every turn ends with every byte of its speech
+        committed — and turns never merge.
 
         Args:
             evt: The session updated event from the server.
@@ -338,12 +358,14 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         await super()._handle_session_updated(evt)
         while self._pending_audio:
             chunk = self._pending_audio.popleft()
+            if chunk is None:
+                await super()._commit_audio_buffer()
+                self._uncommitted_audio = any(
+                    c is not None for c in self._pending_audio
+                )
+                continue
             self._pending_audio_bytes -= len(chunk)
             await super()._send_audio(chunk)
-        if self._commit_after_ready:
-            self._commit_after_ready = False
-            self._uncommitted_audio = False
-            await super()._commit_audio_buffer()
 
     async def stop(self, frame: EndFrame):
         """Commit trailing speech at input end, then tear down.
@@ -358,10 +380,53 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         Cancellation (``CancelFrame``) does not commit: a cancelled
         pipeline abandons its turn.
 
+        Speech still held back at input end — the session never
+        configured — gets a short bounded window to flush and commit
+        (``_INPUT_END_DRAIN_TIMEOUT``); past the window the teardown
+        still runs, but the service then fails loudly rather than
+        dropping held-back speech in silence.
+
         Args:
             frame: The end frame triggering service shutdown.
+
+        Raises:
+            RuntimeError: If the drain window expired with audio still
+                held back — the session never configured, so the
+                held-back speech was dropped, loudly.
         """
+        failure = await self._flush_held_back_audio_at_input_end()
         if self._session_ready and not self._pending_audio and self._uncommitted_audio:
             self._uncommitted_audio = False
             await super()._commit_audio_buffer()
         await super().stop(frame)
+        if failure is not None:
+            raise RuntimeError(failure)
+
+    async def _flush_held_back_audio_at_input_end(self) -> str | None:
+        """Wait, bounded, for a late session configuration to flush the queue.
+
+        The session-configuration window the queue bridges is
+        sub-second; input end gives it one last chance — poll until the
+        queue drains (``session.updated`` flushes and commits it on its
+        own) or the window expires.
+
+        Returns:
+            A failure message when the window expired with audio still
+            held back — the speech cannot be delivered anymore — or
+            ``None`` when nothing was held back or it all flushed.
+
+        """
+        if not (self._uncommitted_audio or self._pending_audio):
+            return None
+        deadline = time.monotonic() + _INPUT_END_DRAIN_TIMEOUT
+        while (not self._session_ready or self._pending_audio) and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        if not self._session_ready or self._pending_audio:
+            deferred = sum(1 for c in self._pending_audio if c is None)
+            return (
+                "uRun transcription session did not become ready before input "
+                f"ended; dropping {self._pending_audio_bytes} bytes of held-back "
+                f"speech and {deferred} deferred utterance boundaries instead of "
+                "closing in silence. Check the realtime endpoint and API key."
+            )
+        return None

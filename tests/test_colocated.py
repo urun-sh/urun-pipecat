@@ -778,6 +778,27 @@ class TestWrapContract:
         with pytest.raises(UrunColocationError, match="not a WebSocket URL"):
             UrunColocated(pipeline, sessions_url="inference.urun.sh:443")
 
+    def test_an_unparsable_sessions_url_override_refuses(self):
+        # urlparse itself raises ValueError on some malformed URLs (an
+        # unterminated bracketed host, say); the wrap turns that into a
+        # refusal the application can catch and fall back from, not a
+        # stack trace out of the standard library.
+        pipeline, *_ = _build_voice_pipeline(host_base="inference.urun.sh:443")
+        before_links = _links(pipeline)
+        with pytest.raises(UrunColocationError, match="cannot be parsed"):
+            UrunColocated(pipeline, sessions_url="wss://[broken/v1/live/sessions")
+        assert _links(pipeline) == before_links
+
+    def test_an_empty_sessions_url_override_refuses(self):
+        # An explicit empty override is a refusal the validator makes —
+        # it must not silently fall through to the URL derived from the
+        # matched services, or a typo'd override goes unnoticed.
+        pipeline, *_ = _build_voice_pipeline(host_base="inference.urun.sh:443")
+        before_links = _links(pipeline)
+        with pytest.raises(UrunColocationError, match="is empty"):
+            UrunColocated(pipeline, sessions_url="")
+        assert _links(pipeline) == before_links
+
     def test_post_wrap_mutation_fails_the_guard_loudly(self):
         pipeline, *_ = _build_voice_pipeline(host_base="inference.urun.sh:443")
         wrapped = UrunColocated(pipeline)
@@ -945,8 +966,11 @@ class TestSessionWire:
         # The parent's keepalive would write raw PCM bytes straight onto
         # a JSON wire; this session's silence travels the same way
         # speech does — a session.input_audio.append of resampled
-        # zeros — and only after the session confirmed, so no keepalive
-        # ever lands in the pre-start window the hosted surface drops.
+        # zeros — and only after the session confirmed. The
+        # confirmation is withheld for a second: keepalives keep firing
+        # at the unconfirmed session, and none of that silence may
+        # reach the socket or the held-back backlog first.
+        live_server.start_delay = 1.0
         session = UrunColocatedSession(
             api_key=TEST_KEY,
             sessions_url=live_server.url,
@@ -954,14 +978,32 @@ class TestSessionWire:
             keepalive_timeout=0.05,
             keepalive_interval=0.02,
         )
+        held = {}
 
+        async def snapshot_while_unconfirmed():
+            # Deep inside the unconfirmed window, after many keepalive
+            # ticks: nothing on the wire, nothing banked against the
+            # session that has not confirmed.
+            await asyncio.sleep(0.3)
+            held["pre_start_audio"] = list(live_server.pre_start_audio)
+            held["appended_audio"] = list(live_server.appended_audio)
+            held["pending_audio_bytes"] = session._pending_audio_bytes
+
+        snapshot = asyncio.create_task(snapshot_while_unconfirmed())
         down, up = await run_test(
             session,
-            frames_to_send=[SleepFrame(sleep=0.8)],
+            frames_to_send=[SleepFrame(sleep=1.5)],
             pipeline_params=PipelineParams(audio_in_sample_rate=SAMPLE_RATE),
             send_end_frame=True,
             start_timeout=5.0,
         )
+        await snapshot
+
+        # The keepalives that fired before the confirmation were held
+        # back entirely — the readiness gate checked session_started.
+        assert held["pre_start_audio"] == []
+        assert held["appended_audio"] == []
+        assert held["pending_audio_bytes"] == 0
 
         silences = [c for c in live_server.appended_audio if c and set(c) == {0}]
         assert silences
@@ -1080,6 +1122,106 @@ class TestSessionWire:
         # dark first — and the stop after the failure has no session
         # left to close.
         assert live_server.closes == 0
+
+    async def test_the_dead_session_report_survives_a_cancelled_close(self, monkeypatch):
+        # The report must not live behind the socket close: a shutdown
+        # that cancels the failing task mid-close — exactly the window
+        # EndFrame teardown runs in — must still have delivered the
+        # application's one permanent error, not a silent stall.
+        session = UrunColocatedSession(api_key=TEST_KEY, sessions_url="ws://x", dial=DIAL)
+        errors = _capture_pushed_error_frames(session, monkeypatch)
+
+        class SocketWhoseCloseIsCancelled:
+            async def close(self):
+                raise asyncio.CancelledError()
+
+        session._websocket = SocketWhoseCloseIsCancelled()
+        try:
+            await session._fail_session("test: the session died")
+        except asyncio.CancelledError:
+            pass  # the simulated shutdown cancel; the report is out
+
+        assert errors and "test: the session died" in errors[0].error
+        assert not session.is_usable
+
+    async def test_audio_after_a_terminal_failure_is_dropped_not_banked(
+        self, live_server, monkeypatch
+    ):
+        # Audio that lands after a terminal failure — the server went
+        # dark mid-conversation, chunks still in flight — is dropped
+        # with the session, never banked against the detached socket
+        # in a backlog that nothing will ever drain.
+        live_server.silent_close_after_start = True
+        session = UrunColocatedSession(
+            api_key=TEST_KEY, sessions_url=live_server.url, dial=DIAL
+        )
+        errors = _capture_pushed_error_frames(session, monkeypatch)
+        chunk = b"\x01\x00" * CHUNK_SAMPLES
+
+        await run_test(
+            session,
+            frames_to_send=[
+                # The server closes and the session fails terminally;
+                # the chunks that follow arrive inside teardown's window.
+                SleepFrame(sleep=0.3),
+                InputAudioRawFrame(audio=chunk, sample_rate=SAMPLE_RATE, num_channels=1),
+                InputAudioRawFrame(audio=chunk, sample_rate=SAMPLE_RATE, num_channels=1),
+                SleepFrame(sleep=0.2),
+            ],
+            pipeline_params=PipelineParams(audio_in_sample_rate=SAMPLE_RATE),
+            send_end_frame=True,
+            start_timeout=5.0,
+        )
+
+        assert any("session.closed" in e.error for e in errors)
+        assert not session.is_usable
+        assert session._pending_audio_bytes == 0
+        assert live_server.appended_audio == []
+        assert live_server.pre_start_audio == []
+
+    async def test_a_teardown_during_the_backlog_drain_cannot_revive_the_session(
+        self, live_server, monkeypatch
+    ):
+        # The backlog drain is the one moment a failure can strike while
+        # the session is mid-flight: a chunk tearing the session down
+        # mid-drain (an over-cap frame, say) must not let the drain's
+        # epilogue mark the session live over a detached socket.
+        live_server.start_delay = 0.3
+        session = UrunColocatedSession(
+            api_key=TEST_KEY, sessions_url=live_server.url, dial=DIAL
+        )
+        errors = _capture_pushed_error_frames(session, monkeypatch)
+        original_ws_send = session._ws_send
+        torn_down_mid_drain = False
+
+        async def tear_down_on_first_append(message):
+            nonlocal torn_down_mid_drain
+            if message.get("type") == "session.input_audio.append" and not torn_down_mid_drain:
+                torn_down_mid_drain = True
+                await session._fail_session("test: the session died mid-drain")
+            return await original_ws_send(message)
+
+        monkeypatch.setattr(session, "_ws_send", tear_down_on_first_append)
+        chunk = b"\x03\x00" * CHUNK_SAMPLES
+
+        await run_test(
+            session,
+            frames_to_send=[
+                # Banked before the confirmation, drained into a session
+                # that dies on the first drained chunk.
+                InputAudioRawFrame(audio=chunk, sample_rate=SAMPLE_RATE, num_channels=1),
+                InputAudioRawFrame(audio=chunk, sample_rate=SAMPLE_RATE, num_channels=1),
+                SleepFrame(sleep=1.0),
+            ],
+            pipeline_params=PipelineParams(audio_in_sample_rate=SAMPLE_RATE),
+            send_end_frame=True,
+            start_timeout=5.0,
+        )
+
+        assert torn_down_mid_drain
+        assert any("mid-drain" in e.error for e in errors)
+        assert not session.is_usable
+        assert session._session_started is False
 
     async def test_unexpected_close_reason_surfaces_as_an_error(
         self, live_server, monkeypatch

@@ -302,7 +302,17 @@ def _validate_sessions_url(url: object) -> str:
     if not isinstance(url, str) or not url.strip():
         raise _refusal("the colocated session URL is empty; pass a ws:// or wss:// URL")
     stripped = url.strip()
-    parsed = urlparse(stripped)
+    try:
+        parsed = urlparse(stripped)
+    except ValueError as e:
+        # urlparse raises (e.g. on an unterminated bracketed host) before
+        # the scheme/netloc check below could refuse it politely; a
+        # stack trace from the standard library is not a wrap-time
+        # refusal the application can catch and fall back from.
+        raise _refusal(
+            f"the colocated session URL {stripped!r} cannot be parsed — the session "
+            f"surface dials ws:// or wss:// ({e})"
+        ) from e
     if parsed.scheme not in ("ws", "wss") or not parsed.netloc:
         raise _refusal(
             f"the colocated session URL {stripped!r} is not a WebSocket URL — the session "
@@ -878,26 +888,30 @@ class UrunColocatedSession(WebsocketSTTService):
         await self._send_audio(audio)
         yield None
 
-    async def _teardown_dead_session(self):
-        """Mark the session dead and tear its socket down (no error push).
+    def _teardown_dead_session(self):
+        """Mark the session dead and detach its socket (no awaits).
 
         The shared core of every terminal failure: the session stops
         being usable (audio stops flowing to it), stops being startable
         (held-back speech is dropped — the app that catches the error
         decides what to re-send where, not the library), is marked
         disconnecting (the parent's teardown stays quiet instead of
-        reporting a second, generic error), and its socket is closed.
+        reporting a second, generic error), and its socket is detached
+        so nothing else can send on it. The socket is left open for the
+        caller to close after the failure has been published: a close
+        awaited before the report could be cancelled by shutdown and
+        swallow the application's only error.
+
+        Returns:
+            The detached socket, if there was one, for the caller to
+            close once the failure is on the record.
         """
         self._session_started = False
         self._pending_audio.clear()
         self._pending_audio_bytes = 0
         self._disconnecting = True
-        if self._websocket is not None:
-            websocket, self._websocket = self._websocket, None
-            try:
-                await websocket.close()
-            except Exception:
-                pass  # the socket was already dying; it is down either way
+        websocket, self._websocket = self._websocket, None
+        return websocket
 
     async def _fail_session(self, message: str, exception: Exception | None = None):
         """Fail the session terminally: torn down and surfaced once.
@@ -908,13 +922,21 @@ class UrunColocatedSession(WebsocketSTTService):
         :meth:`_teardown_dead_session`) plus exactly one
         ``force_treat_as_permanent`` error, so the application sees
         the failure instead of a silent stall or a half-alive service.
+        The report is published before the detached socket is closed:
+        shutdown that cancels this task during cleanup must not
+        swallow it — the socket is down either way.
         """
-        await self._teardown_dead_session()
+        websocket = self._teardown_dead_session()
         await self.push_error(
             error_msg=f"{self}: {message}",
             exception=exception,
             force_treat_as_permanent=True,
         )
+        if websocket is not None:
+            try:
+                await websocket.close()
+            except Exception:
+                pass  # the socket was already dying; it is down either way
 
     async def _send_audio(self, audio: bytes):
         """Resample, hold back until started, then append.
@@ -929,6 +951,11 @@ class UrunColocatedSession(WebsocketSTTService):
         """
         audio = await self._resampler.resample(audio, self.sample_rate, URUN_COLOCATED_SAMPLE_RATE)
         if not audio:
+            return
+        if self._disconnecting:
+            # A terminal teardown owns this session; audio landing in
+            # its window is dropped with the session, not banked against
+            # the detached socket.
             return
         if not self._session_started:
             if self._pending_audio_bytes + len(audio) > _PENDING_AUDIO_MAX_BYTES:
@@ -1088,6 +1115,11 @@ class UrunColocatedSession(WebsocketSTTService):
                     "audio": base64.b64encode(chunk).decode("utf-8"),
                 }
             )
+        if self._disconnecting:
+            # The session was torn down while the drain was sending (say
+            # an over-cap chunk failed it mid-drain); marking it live now
+            # would revive a session with no socket behind it.
+            return
         self._session_started = True
 
     async def _handle_input_transcript_delta(self, event: dict):
@@ -1215,8 +1247,7 @@ class UrunColocatedSession(WebsocketSTTService):
         # session disconnecting, so the receive loop's own unwind (the
         # raise below travels through it) reports nothing on top of
         # this — the failure surfaces exactly once.
-        await self.push_error(error_msg=msg, force_treat_as_permanent=True)
-        await self._teardown_dead_session()
+        await self._fail_session(f"colocated session error [{code}]: {message}")
         raise Exception(msg)
 
 
@@ -1286,7 +1317,12 @@ def UrunColocated(pipeline: Pipeline, *, sessions_url: str | None = None) -> Pip
     _wrap_disclosures(match, context, instructions)
 
     dial = f"{URUN_S2S_POOL}/{match.stt_token}/{match.llm_token}/{match.tts_token}"
-    effective_sessions_url = _validate_sessions_url(sessions_url or match.sessions_url)
+    # An explicit override — including an empty string, which is a
+    # refusal the validator makes, not a request to fall back to the
+    # derived URL — replaces the matched services' surface.
+    effective_sessions_url = _validate_sessions_url(
+        sessions_url if sessions_url is not None else match.sessions_url
+    )
     session = UrunColocatedSession(
         api_key=match.api_key,
         sessions_url=effective_sessions_url,

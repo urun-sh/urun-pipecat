@@ -33,10 +33,15 @@ DEFAULT_URUN_STT_MODEL = "nemotron-3.5-asr:fp16"
 """Default STT model id (the shared nemotron ASR card)."""
 
 _PENDING_AUDIO_MAX_BYTES = 60 * 24_000 * 2
-"""Held-back audio cap while the session is not configured: 60 s of
-16-bit mono PCM at the session's 24 kHz rate. The queue exists to bridge
-the session-configuration window; this much backlog means the session
-is dead, and the service fails loudly instead of discarding speech."""
+"""Held-back audio cap while the session is not configured, in bytes.
+The queue holds the audio at the rate the parent pipeline delivers it,
+which is the session's 24 kHz on the Pipecat versions that resample
+upstream of the service, and the pipeline's input rate on versions that
+resample inside the parent's send (the package's 1.11 floor) — so the
+same byte ceiling spans more or less real time depending on the
+pipeline's rate. The queue exists to bridge the session-configuration
+window; this much backlog means the session is dead, and the service
+fails loudly instead of discarding speech."""
 
 _INPUT_END_DRAIN_TIMEOUT = 2.0
 """Seconds the input-end shutdown waits for a late session configuration
@@ -118,7 +123,11 @@ class UrunSTTService(OpenAIRealtimeSTTService):
       ``session.update`` locks the session into a plain realtime
       session, and the transcription-typed update is then refused — no
       transcripts, ever. Audio arriving before ``session.updated`` is
-      queued and flushed in order once the session is ready.
+      queued and flushed in order once the session is ready. A flush
+      step whose send fails keeps its entry queued — the parent
+      reports transport failures through ``push_error`` and returns
+      without raising — so a reconnect re-runs the flush on the new
+      session, and input end still fails loudly if nothing recovers.
     - Commits at every utterance boundary, because finals are
       commit-driven: the server finalizes a turn's transcript only when
       the client commits, and uncommitted interim text is not durable
@@ -203,6 +212,12 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         self._pending_audio_bytes = 0
         self._uncommitted_audio = False
         self._pending_overflow = False
+        # Set by ``push_error`` — the parent's transport code reports
+        # send failures through it and returns without raising — and
+        # read by the held-back-audio drain after each step, so a step
+        # that failed keeps its entry queued instead of being popped as
+        # delivered.
+        self._drain_step_failed = False
 
         super().__init__(
             api_key=resolved_api_key,
@@ -286,6 +301,25 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         _strip_transcription_model(message)
         await super()._ws_send(message)
 
+    async def push_error(self, error_msg: str, **kwargs):
+        """Flag the transport failure the drain must not treat as delivery.
+
+        Both supported Pipecat versions report a failed websocket send
+        through this hook and return without raising, so a completed
+        ``_send_audio``/``_commit_audio_buffer`` call is not proof the
+        bytes reached the server. The held-back-audio drain clears the
+        flag before its first step and checks it after every one, so a
+        step that failed keeps its entry queued. Errors pushed outside a
+        drain set the flag harmlessly; the next drain re-arms it.
+
+        Args:
+            error_msg: The error message, as the parent passes it.
+            **kwargs: Parent-specific context (exception, category, ...),
+                forwarded unchanged.
+        """
+        self._drain_step_failed = True
+        await super().push_error(error_msg, **kwargs)
+
     async def _send_audio(self, audio: bytes):
         """Hold audio back until the session is configured, in order.
 
@@ -298,7 +332,11 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         ``_handle_session_updated`` drain it.
 
         Args:
-            audio: Raw audio bytes at 24 kHz.
+            audio: Raw audio bytes at the rate the parent pipeline
+                delivers them: the session's 24 kHz on the Pipecat
+                versions that resample upstream of the service, the
+                pipeline's input rate on the versions that resample
+                inside the parent's send (the package's 1.11 floor).
 
         Raises:
             RuntimeError: If held-back audio has passed — or would pass —
@@ -359,24 +397,40 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         popped, while in flight — so everything that keys off the queue
         sees the truth: an input end that lands mid-flush waits for the
         in-flight step instead of tearing down under it, and live audio
-        queues behind it in order rather than racing it. A queue that
-        drains also clears the overflow latch: the session works again,
-        and only a session that dies anew can trip the cap anew.
+        queues behind it in order rather than racing it.
+
+        A completed step is not proof of delivery: both supported
+        Pipecat versions report a failed websocket send through
+        ``push_error`` and return without raising, so the drain checks
+        the flag after every step and stops at the first failure,
+        leaving the failed entry — and everything queued behind it —
+        queued. Every reconnect re-sends ``session.update``, whose
+        ``session.updated`` reply re-runs this drain, so a recovered
+        session delivers the queue on its own; a session that never
+        recovers leaves the queue to the input-end failure, which
+        reports the drop loudly. A queue that drains also clears the
+        overflow latch: the session works again, and only a session
+        that dies anew can trip the cap anew.
 
         Args:
             evt: The session updated event from the server.
         """
         await super()._handle_session_updated(evt)
+        self._drain_step_failed = False
         while self._pending_audio:
             chunk = self._pending_audio[0]
             if chunk is None:
                 await super()._commit_audio_buffer()
+                if self._drain_step_failed:
+                    return
                 self._uncommitted_audio = any(
                     c is not None for c in self._pending_audio
                 )
                 self._pending_audio.popleft()
                 continue
             await super()._send_audio(chunk)
+            if self._drain_step_failed:
+                return
             self._pending_audio.popleft()
             self._pending_audio_bytes -= len(chunk)
         self._pending_overflow = False

@@ -4,17 +4,17 @@
 
 """Smoke tests for the foundational example: import and construct offline."""
 
-import examples.foundational as foundational
 from pipecat.processors.aggregators.llm_context import LLMContext
+
+from urun_pipecat.examples import foundational
+from urun_pipecat.examples.config import ExampleConfig
 
 
 def test_import_and_construct_offline(monkeypatch):
     monkeypatch.setenv("URUN_API_KEY", "urun_sk_dummy")
+    config = ExampleConfig.from_env()
     transport, worker, context = foundational.build_pipeline(
-        "https://example.daily.co/room",
-        None,
-        "urun_sk_dummy",
-        foundational.DEFAULT_URUN_MODEL,
+        config, "https://example.daily.co/room", None
     )
     assert type(transport).__name__ == "DailyTransport"
     assert type(worker).__name__ == "PipelineWorker"
@@ -28,4 +28,3 @@ def test_weather_tool_schema_declares_city():
     assert schema.name == "get_weather"
     assert "city" in schema.properties
     assert "city" in schema.required
-

@@ -6,19 +6,25 @@
 
 Construction defaults and loud failures, the model-on-URL WebSocket
 override (read from current settings at connect time), the
-``session.update`` shape, and the parent event handlers driving
-interim/final transcript frames over a recorded event sequence.
+``session.update`` shape (model stripped, audio gated on
+``session.updated``, boundary commits deferred until held-back audio
+flushes), and the parent event handlers driving interim/final
+transcript frames over a recorded event sequence.
 
 ``TestEndToEndConsumer`` drives the service against a real local
 ``websockets`` server speaking uRun's realtime transcription wire: the
 upgrade's auth and model refusals, the over-the-wire session
 configuration, appended audio, the local-VAD commit, and the reply
-events surfacing as Pipecat frames.
+events surfacing as Pipecat frames — for a single utterance, for
+multi-utterance speech with a boundary per segment, and for trailing
+speech committed at input end. ``TestHubWireRules`` pins the fake
+server's encoding of the hosted session's refusals with a raw client.
 """
 
+import asyncio
 import base64
 import json
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import pytest
 from pipecat.frames.frames import (
@@ -29,9 +35,11 @@ from pipecat.frames.frames import (
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.pipeline.worker import PipelineParams
+from pipecat.services.openai.stt import OpenAIRealtimeSTTService
 from pipecat.services.websocket_service import WebsocketService
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
+from websockets.asyncio.client import connect as websocket_connect
 from websockets.asyncio.server import serve as websocket_serve
 from websockets.datastructures import Headers
 from websockets.http11 import Response
@@ -69,13 +77,18 @@ async def _connect_via_override(service: UrunSTTService, monkeypatch) -> tuple:
 
 
 async def _session_update_audio_input(service: UrunSTTService, monkeypatch) -> dict:
-    """Trigger ``session.created`` and return the session.update's audio.input."""
+    """Trigger ``session.created`` and return the session.update's audio.input.
+
+    Captures at the parent class level so the full send chain — including
+    the service's ``_ws_send`` override — runs before the message is
+    recorded: what this helper returns is what the server would see.
+    """
     sent: list[dict] = []
 
-    async def capture_ws_send(message):
+    async def capture_wire_send(self, message):
         sent.append(message)
 
-    monkeypatch.setattr(service, "_ws_send", capture_ws_send)
+    monkeypatch.setattr(OpenAIRealtimeSTTService, "_ws_send", capture_wire_send)
     await service._handle_session_created({"type": "session.created"})
     (message,) = sent
     return message["session"]["audio"]["input"]
@@ -121,17 +134,22 @@ class TestConstruction:
             settings=UrunSTTService.Settings(prompt="focus on product names"),
         )
         audio_input = await _session_update_audio_input(service, monkeypatch)
-        assert audio_input["transcription"]["model"] == DEFAULT_URUN_STT_MODEL
+        # The model never rides the session update — the session is
+        # bound at upgrade time; it stays in settings, where the connect
+        # URL reads it.
+        assert "model" not in audio_input["transcription"]
         assert audio_input["transcription"]["language"] == "en"
         assert audio_input["transcription"]["prompt"] == "focus on product names"
+        assert service._settings.model == DEFAULT_URUN_STT_MODEL
 
         model_only = UrunSTTService(
             api_key="urun_sk_x",
             settings=UrunSTTService.Settings(model="x:y"),
         )
         audio_input = await _session_update_audio_input(model_only, monkeypatch)
-        assert audio_input["transcription"]["model"] == "x:y"
+        assert "model" not in audio_input["transcription"]
         assert audio_input["transcription"]["language"] == "en"
+        assert model_only._settings.model == "x:y"
 
     async def test_turn_detection_other_than_false_raises(self):
         with pytest.raises(ValueError, match="turn_detection"):
@@ -271,25 +289,150 @@ class TestRuntimeModelChange:
 
 
 class TestSessionUpdate:
+    """The over-the-wire session configuration, after the model strip.
+
+    The capture patches the parent class so the service's ``_ws_send``
+    override runs first: these assert what the server would receive.
+    """
+
     async def test_session_update_matches_transcription_session(self, monkeypatch):
         service = UrunSTTService(api_key="urun_sk_x")
 
         sent: list[dict] = []
 
-        async def capture_ws_send(message):
+        async def capture_wire_send(self, message):
             sent.append(message)
 
-        monkeypatch.setattr(service, "_ws_send", capture_ws_send)
+        monkeypatch.setattr(OpenAIRealtimeSTTService, "_ws_send", capture_wire_send)
         await service._handle_session_created({"type": "session.created"})
 
-        message = sent[0]
+        (message,) = sent
         assert message["type"] == "session.update"
         assert message["session"]["type"] == "transcription"
         audio_input = message["session"]["audio"]["input"]
         assert audio_input["format"] == {"type": "audio/pcm", "rate": 24000}
-        assert audio_input["transcription"]["model"] == DEFAULT_URUN_STT_MODEL
+        # The session is bound to its model at upgrade time; naming one
+        # here would have the update refused.
+        assert "model" not in audio_input["transcription"]
         assert audio_input["transcription"]["language"] == "en"
         assert audio_input["turn_detection"] is None
+
+
+    async def test_strip_reaches_the_flat_transcription_shape(self, monkeypatch):
+        # Pipecat sends the nested shape today; the flat shape is the
+        # same field under another name, and both must leave the wire.
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_update")
+        service = UrunSTTService()
+        sent: list[dict] = []
+
+        async def capture_wire_send(self, message):
+            sent.append(message)
+
+        monkeypatch.setattr(OpenAIRealtimeSTTService, "_ws_send", capture_wire_send)
+        await service._ws_send(
+            {
+                "type": "session.update",
+                "session": {
+                    "input_audio_transcription": {"model": "other-asr:fp16", "language": "en"}
+                },
+            }
+        )
+
+        (message,) = sent
+        flat = message["session"]["input_audio_transcription"]
+        assert "model" not in flat
+        assert flat["language"] == "en"
+
+
+class TestPreReadyAudioGate:
+    """Audio held back until ``session.updated``, then flushed in order.
+
+    An append that reaches the server before the session.update locks
+    the session as plain realtime and no transcript ever arrives, so
+    audio is queued client-side; the boundary commit that outruns the
+    queue must wait for it too, or the server would finalize nothing.
+    """
+
+    @staticmethod
+    async def _capture_sends(service: UrunSTTService, monkeypatch) -> list[tuple]:
+        """Capture what the flush hands the parent, skipping the wire.
+
+        The parent's ``_send_audio`` resamples on some Pipecat versions
+        and only encodes on others, and both it and the commit need a
+        live pipeline state a bare service lacks; these tests assert
+        queueing semantics, so they record the boundary of the override
+        instead: what the parent would have been asked to send, in
+        order, tagged by kind.
+        """
+        sent: list[tuple] = []
+
+        async def capture_send_audio(self, audio):
+            sent.append(("append", audio))
+
+        async def capture_commit(self):
+            sent.append(("commit", None))
+
+        monkeypatch.setattr(OpenAIRealtimeSTTService, "_send_audio", capture_send_audio)
+        monkeypatch.setattr(OpenAIRealtimeSTTService, "_commit_audio_buffer", capture_commit)
+        return sent
+
+    async def test_audio_before_session_updated_is_queued_then_flushed(self, monkeypatch):
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_gate")
+        service = UrunSTTService()
+        sent = await self._capture_sends(service, monkeypatch)
+        service._session_ready = False
+
+        await service._send_audio(b"aa")
+        await service._send_audio(b"bb")
+        assert sent == [], "the server must not see an append before session.updated"
+
+        await service._handle_session_updated({"type": "session.updated"})
+
+        assert sent == [("append", b"aa"), ("append", b"bb")]
+
+    async def test_boundary_commit_before_ready_defers_until_flushed(self, monkeypatch):
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_gate")
+        service = UrunSTTService()
+        sent = await self._capture_sends(service, monkeypatch)
+        service._session_ready = False
+
+        # A VAD stop fires while the session is still configuring and the
+        # turn's speech is still client-side.
+        await service._send_audio(b"aa")
+        await service._commit_audio_buffer()
+        assert sent == []
+
+        await service._handle_session_updated({"type": "session.updated"})
+
+        assert sent == [("append", b"aa"), ("commit", None)]
+
+    async def test_live_append_cannot_overtake_held_back_audio(self, monkeypatch):
+        # The gate holds new appends behind an unflushed queue, so audio
+        # reaches the server in the order it was spoken.
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_gate")
+        service = UrunSTTService()
+        sent = await self._capture_sends(service, monkeypatch)
+        service._session_ready = False
+
+        await service._send_audio(b"first")
+        service._session_ready = True
+        await service._send_audio(b"second")
+
+        await service._handle_session_updated({"type": "session.updated"})
+
+        assert sent == [("append", b"first"), ("append", b"second")]
+
+    async def test_stalled_session_fails_loudly_instead_of_queueing_forever(self, monkeypatch):
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_gate")
+        service = UrunSTTService()
+        sent = await self._capture_sends(service, monkeypatch)
+        service._session_ready = False
+
+        chunk = b"a" * 1_000_000
+        with pytest.raises(RuntimeError, match="did not become ready"):
+            for _ in range(4):
+                await service._send_audio(chunk)
+        assert sent == []
 
 
 class TestTranscriptFrames:
@@ -338,12 +481,20 @@ class FakeUrunRealtimeServer:
 
     The front door refuses before the upgrade completes: a bearer key other
     than the bound one answers 401, a model (or intent) other than the bound
-    one answers 404 — the refusals a consumer must observe, never silence. A
-    session that upgrades is driven end to end: ``session.created`` on
-    connect, ``session.updated`` in answer to the service's
-    ``session.update``, appended audio recorded, and on
-    ``input_audio_buffer.commit`` the scripted deltas plus the completed
-    transcript stream back.
+    one answers 404 — the refusals a consumer must observe, never silence.
+    A session that upgrades is driven end to end, under the same rules the
+    hosted session enforces:
+
+    - ``session.created`` on connect; a ``session.update`` whose
+      transcription configuration names a model is refused with a typed
+      error and no ``session.updated`` — the session is already bound to
+      the model on its connect URL.
+    - An ``input_audio_buffer.append`` that arrives before any
+      ``session.update`` locks the session as plain realtime; the
+      transcription-typed update is then refused the same way.
+    - On ``input_audio_buffer.commit`` the next scripted utterance streams
+      back: its deltas, then the completed transcript. An exhausted
+      script answers nothing, like a server with nothing buffered.
     """
 
     def __init__(self, *, model: str, api_key: str) -> None:
@@ -353,8 +504,9 @@ class FakeUrunRealtimeServer:
         self.session_updates: list[dict] = []
         self.appended_audio: list[bytes] = []
         self.commits = 0
-        self.deltas = ["Hello", " there"]
-        self.final_text = "Hello there"
+        self.errors: list[dict] = []
+        self.utterances: list[tuple[list[str], str]] = [(["Hello", " there"], "Hello there")]
+        self._locked_plain = False
         self._server = None
 
     async def start(self) -> "FakeUrunRealtimeServer":
@@ -395,29 +547,67 @@ class FakeUrunRealtimeServer:
             event = json.loads(raw)
             kind = event.get("type")
             if kind == "session.update":
-                self.session_updates.append(event)
-                await websocket.send(json.dumps({"type": "session.updated"}))
+                session = event.get("session") or {}
+                transcription = (session.get("audio") or {}).get("input", {}).get("transcription")
+                flat = session.get("input_audio_transcription")
+                model_claim = None
+                if isinstance(transcription, dict) and "model" in transcription:
+                    model_claim = transcription["model"]
+                elif isinstance(flat, dict) and "model" in flat:
+                    model_claim = flat["model"]
+                if model_claim is not None:
+                    await self._refuse_update(
+                        websocket,
+                        "input_audio_transcription.model",
+                        "the session is bound to its model at upgrade time; a session.update "
+                        "must not name one",
+                    )
+                elif self._locked_plain:
+                    await self._refuse_update(
+                        websocket,
+                        "session.type",
+                        "audio appended before the session was configured locked the session "
+                        "as a plain realtime session; the transcription update is refused",
+                    )
+                else:
+                    self.session_updates.append(event)
+                    await websocket.send(json.dumps({"type": "session.updated"}))
             elif kind == "input_audio_buffer.append":
+                if not self.session_updates:
+                    self._locked_plain = True
                 self.appended_audio.append(base64.b64decode(event["audio"]))
             elif kind == "input_audio_buffer.commit":
                 self.commits += 1
-                for delta in self.deltas:
+                if self.utterances:
+                    deltas, final_text = self.utterances.pop(0)
+                    for delta in deltas:
+                        await websocket.send(
+                            json.dumps(
+                                {
+                                    "type": "conversation.item.input_audio_transcription.delta",
+                                    "delta": delta,
+                                }
+                            )
+                        )
                     await websocket.send(
                         json.dumps(
                             {
-                                "type": "conversation.item.input_audio_transcription.delta",
-                                "delta": delta,
+                                "type": "conversation.item.input_audio_transcription.completed",
+                                "transcript": final_text,
                             }
                         )
                     )
-                await websocket.send(
-                    json.dumps(
-                        {
-                            "type": "conversation.item.input_audio_transcription.completed",
-                            "transcript": self.final_text,
-                        }
-                    )
-                )
+
+    async def _refuse_update(self, websocket, param: str, message: str) -> None:
+        """Answer a session.update with a typed error, never silence."""
+        error = {
+            "type": "error",
+            "code": "unsupported_field",
+            "param": param,
+            "message": message,
+        }
+        self.errors.append(error)
+        await websocket.send(json.dumps(error))
 
 
 @pytest.fixture
@@ -428,6 +618,23 @@ async def realtime_server():
     ).start()
     yield server
     await server.close()
+
+
+async def _wait_until(predicate, tries: int = 20, delay: float = 0.05) -> None:
+    """Give the server's coroutine a beat to record what it received.
+
+    The server records events in its own task; assertions about them run
+    in the test's, which can land first after a teardown.
+    """
+    for _ in range(tries):
+        if predicate():
+            return
+        await asyncio.sleep(delay)
+
+
+def _bound_uri(server: FakeUrunRealtimeServer) -> str:
+    """The upgrade URL the front door admits: intent and model bound."""
+    return f"{server.url}?intent=transcription&model={quote(DEFAULT_URUN_STT_MODEL, safe='')}"
 
 
 class TestEndToEndConsumer:
@@ -478,7 +685,10 @@ class TestEndToEndConsumer:
         assert update["session"]["type"] == "transcription"
         audio_input = update["session"]["audio"]["input"]
         assert audio_input["format"] == {"type": "audio/pcm", "rate": 24000}
-        assert audio_input["transcription"]["model"] == DEFAULT_URUN_STT_MODEL
+        # The fake refuses an update that names a model (the session is
+        # bound at upgrade time) — no session.updated, no transcript — so
+        # the fact this update was accepted proves the strip happened.
+        assert "model" not in audio_input["transcription"]
         assert audio_input["transcription"]["language"] == "en"
         assert audio_input["turn_detection"] is None
 
@@ -497,6 +707,94 @@ class TestEndToEndConsumer:
         assert final == ["Hello there"]
 
         # A clean run surfaces no error upstream.
+        assert not any(isinstance(f, ErrorFrame) for f in up)
+
+    async def test_multi_utterance_speech_yields_a_final_for_every_utterance(self, realtime_server):
+        # Finals are commit-driven: every utterance must close at a
+        # boundary to keep its transcript. Speech A closes at its VAD
+        # stop, speech B at its own — the pauses a pipeline's local VAD
+        # detects — so multi-utterance audio keeps every segment.
+        audio_a = bytes(range(256)) * 8
+        audio_b = bytes(range(128)) * 16
+        realtime_server.utterances = [
+            (["Hello", " there"], "Hello there"),
+            (["Can you", " hear me"], "Can you hear me"),
+        ]
+        service = UrunSTTService(
+            api_key=realtime_server.api_key,
+            base_url=realtime_server.url,
+            reconnect_backoff_min_wait=0.05,
+            reconnect_backoff_max_wait=0.1,
+        )
+
+        down, up = await run_test(
+            service,
+            frames_to_send=[
+                InputAudioRawFrame(audio=audio_a, sample_rate=24000, num_channels=1),
+                VADUserStoppedSpeakingFrame(),
+                InputAudioRawFrame(audio=audio_b, sample_rate=24000, num_channels=1),
+                VADUserStoppedSpeakingFrame(),
+                # A beat for the second turn's reply events to reach the
+                # receive loop before EndFrame tears the pipeline down.
+                SleepFrame(sleep=0.5),
+            ],
+            pipeline_params=PipelineParams(audio_in_sample_rate=24000),
+            send_end_frame=True,
+            start_timeout=5.0,
+        )
+
+        assert realtime_server.appended_audio == [audio_a, audio_b]
+        # Two boundaries, two commits; nothing was left uncommitted, so
+        # the input-end safety-net commit stays quiet.
+        assert realtime_server.commits == 2
+        interim = [f.text for f in down if isinstance(f, InterimTranscriptionFrame)]
+        final = [f.text for f in down if isinstance(f, TranscriptionFrame)]
+        assert interim == ["Hello", " there", "Can you", " hear me"]
+        assert final == ["Hello there", "Can you hear me"]
+        assert not any(isinstance(f, ErrorFrame) for f in up)
+
+    async def test_trailing_speech_is_committed_at_input_end(self, realtime_server):
+        # Utterance A closes at its VAD boundary; utterance B ends only
+        # when the input does, so its turn rides the input-end commit.
+        # The commit is sent before the teardown (the parent's stop drops
+        # sends once it starts), but the final it triggers races the
+        # teardown, so the observable here is the server-side commit
+        # count: the trailing speech must reach the server as a
+        # committed turn, never be silently dropped.
+        audio_a = bytes(range(256)) * 8
+        audio_b = bytes(range(128)) * 16
+        realtime_server.utterances = [
+            (["Hello", " there"], "Hello there"),
+            (["Bye", " now"], "Bye now"),
+        ]
+        service = UrunSTTService(
+            api_key=realtime_server.api_key,
+            base_url=realtime_server.url,
+            reconnect_backoff_min_wait=0.05,
+            reconnect_backoff_max_wait=0.1,
+        )
+
+        down, up = await run_test(
+            service,
+            frames_to_send=[
+                InputAudioRawFrame(audio=audio_a, sample_rate=24000, num_channels=1),
+                VADUserStoppedSpeakingFrame(),
+                InputAudioRawFrame(audio=audio_b, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.3),
+            ],
+            pipeline_params=PipelineParams(audio_in_sample_rate=24000),
+            send_end_frame=True,
+            start_timeout=5.0,
+        )
+
+        # The server saw both turns: the VAD boundary commit and the
+        # input-end commit for the trailing speech. The server records in
+        # its own coroutine, which can land after the teardown.
+        await _wait_until(lambda: realtime_server.commits == 2)
+        assert realtime_server.commits == 2
+        # Final A was observed in the live pipeline; final B races the
+        # teardown and is deliberately not asserted.
+        assert [f.text for f in down if isinstance(f, TranscriptionFrame)] == ["Hello there"]
         assert not any(isinstance(f, ErrorFrame) for f in up)
 
     async def test_bad_key_refused_at_upgrade_surfaces_error_frame(self, realtime_server):
@@ -541,3 +839,73 @@ class TestEndToEndConsumer:
         assert not any(
             isinstance(f, (InterimTranscriptionFrame, TranscriptionFrame)) for f in (*down, *up)
         )
+
+
+class TestHubWireRules:
+    """The fake server's encoding of the hosted session's rules.
+
+    The service's end-to-end tests rely on the fake refusing what the
+    hosted session refuses; these pin the refusals with a raw client on
+    the same wire, so the fake cannot silently soften and leave a
+    package regression undetected.
+    """
+
+    async def test_session_update_naming_a_model_is_refused(self, realtime_server):
+        async with websocket_connect(
+            _bound_uri(realtime_server),
+            additional_headers={"Authorization": f"Bearer {realtime_server.api_key}"},
+        ) as websocket:
+            await websocket.recv()  # session.created
+
+            await websocket.send(
+                json.dumps(
+                    {
+                        "type": "session.update",
+                        "session": {
+                            "type": "transcription",
+                            "audio": {
+                                "input": {"transcription": {"model": DEFAULT_URUN_STT_MODEL}}
+                            },
+                        },
+                    }
+                )
+            )
+            reply = json.loads(await asyncio.wait_for(websocket.recv(), 1.0))
+
+        assert reply["type"] == "error"
+        assert reply["code"] == "unsupported_field"
+        assert reply["param"] == "input_audio_transcription.model"
+        assert realtime_server.session_updates == []
+
+    async def test_append_before_session_update_locks_the_session(self, realtime_server):
+        async with websocket_connect(
+            _bound_uri(realtime_server),
+            additional_headers={"Authorization": f"Bearer {realtime_server.api_key}"},
+        ) as websocket:
+            await websocket.recv()  # session.created
+
+            await websocket.send(
+                json.dumps(
+                    {
+                        "type": "input_audio_buffer.append",
+                        "audio": base64.b64encode(b"a").decode(),
+                    }
+                )
+            )
+            await websocket.send(
+                json.dumps(
+                    {
+                        "type": "session.update",
+                        "session": {
+                            "type": "transcription",
+                            "audio": {"input": {"transcription": {"language": "en"}}},
+                        },
+                    }
+                )
+            )
+            reply = json.loads(await asyncio.wait_for(websocket.recv(), 1.0))
+
+        assert reply["type"] == "error"
+        assert reply["code"] == "unsupported_field"
+        assert reply["param"] == "session.type"
+        assert realtime_server.session_updates == []

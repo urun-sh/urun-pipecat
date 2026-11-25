@@ -924,19 +924,24 @@ class UrunColocatedSession(WebsocketSTTService):
         the failure instead of a silent stall or a half-alive service.
         The report is published before the detached socket is closed:
         shutdown that cancels this task during cleanup must not
-        swallow it — the socket is down either way.
+        swallow it — and the close runs in a finally regardless, so
+        the cancellation that interrupts the report cannot leak the
+        socket either (the report is out either way; the socket is
+        down either way).
         """
         websocket = self._teardown_dead_session()
-        await self.push_error(
-            error_msg=f"{self}: {message}",
-            exception=exception,
-            force_treat_as_permanent=True,
-        )
-        if websocket is not None:
-            try:
-                await websocket.close()
-            except Exception:
-                pass  # the socket was already dying; it is down either way
+        try:
+            await self.push_error(
+                error_msg=f"{self}: {message}",
+                exception=exception,
+                force_treat_as_permanent=True,
+            )
+        finally:
+            if websocket is not None:
+                try:
+                    await websocket.close()
+                except Exception:
+                    pass  # the socket was already dying; it is down either way
 
     async def _send_audio(self, audio: bytes):
         """Resample, hold back until started, then append.

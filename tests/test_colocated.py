@@ -339,6 +339,30 @@ class FakeGPTLiveServer:
             return Response(401, "Unauthorized", Headers(), b"{}")
         return None
 
+    async def _observe_while_start_withheld(self, websocket) -> None:
+        """Keep reading through a start_delay, recording pre-start audio.
+
+        The delay must not deafen the server: a client that sends
+        audio before session.started has to be caught in the act and
+        recorded as pre-start audio, not left unread in the socket to
+        be misclassified as post-confirmation traffic once the delay
+        ends. No turn accounting here — a session that has not started
+        cannot complete a turn.
+        """
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + self.start_delay
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            try:
+                raw = await asyncio.wait_for(websocket.recv(), timeout=remaining)
+            except TimeoutError:
+                return
+            event = json.loads(raw)
+            if event.get("type") == "session.input_audio.append":
+                self.pre_start_audio.append(base64.b64decode(event["audio"]))
+
     async def _session(self, websocket) -> None:
         started = False
         since_turn = 0
@@ -352,7 +376,7 @@ class FakeGPTLiveServer:
                 if self.stall_start:
                     continue
                 if self.start_delay:
-                    await asyncio.sleep(self.start_delay)
+                    await self._observe_while_start_withheld(websocket)
                 await websocket.send(
                     json.dumps({"type": "session.started", "session": {"id": "sess_fake"}})
                 )

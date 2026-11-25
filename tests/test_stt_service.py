@@ -52,7 +52,7 @@ from urun_pipecat import (
     URUN_REALTIME_URL,
     UrunSTTService,
 )
-from urun_pipecat.stt import _PENDING_AUDIO_MAX_BYTES
+from urun_pipecat.stt import _PENDING_AUDIO_MAX_BYTES, _PendingAudioOverflowError
 
 PARENT_URI = f"{URUN_REALTIME_URL}?intent=transcription"
 """The URI the parent's ``_connect_websocket`` builds from ``_base_url``."""
@@ -665,6 +665,138 @@ class TestPreReadyAudioGate:
         assert not service._uncommitted_audio
         sent_types = {json.loads(message)["type"] for message in alive.sent}
         assert sent_types == {"input_audio_buffer.append", "input_audio_buffer.commit"}
+
+    async def test_concurrent_cap_error_cannot_fail_a_delivered_step(self, monkeypatch):
+        # While the drain awaits a step's send, the frame task can trip
+        # the held-back cap — the pipeline is still pumping frames — and
+        # the parent reports that exception through this same push_error
+        # hook, from the frame task's own context. It must not fail the
+        # in-flight step: the step's bytes went out, so a false failure
+        # would re-send them as duplicate speech on the next drain, and
+        # the early return would leave the overflow latch set — a
+        # healthy session wedged until a reconnect. The cap error is
+        # skipped for the drain's flag (it is not a transport failure;
+        # the drain never runs the held-back path that raises it) while
+        # still flowing to the parent's error channel untouched.
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_gate")
+        service = UrunSTTService()
+        service._sample_rate = 24_000
+        service._session_ready = False
+
+        pushed: list[str] = []
+
+        async def record_push_error(self, error_msg, **kwargs):
+            pushed.append(error_msg)
+
+        monkeypatch.setattr(FrameProcessor, "push_error", record_push_error)
+
+        chunk = b"a" * 1_000_000
+        for _ in range(2):
+            await service._send_audio(chunk)
+        with pytest.raises(RuntimeError, match="did not become ready"):
+            await service._send_audio(chunk)
+        assert service._pending_overflow
+
+        class NoisyAliveSocket:
+            def __init__(self):
+                self.sent: list[str] = []
+
+            async def send(self, data):
+                # The frame task's cap error lands mid-step, reported
+                # exactly as the parent's frame-processor catch reports
+                # it: same hook, another task's context.
+                await service.push_error(
+                    error_msg="Uncaught exception: uRun cap",
+                    exception=_PendingAudioOverflowError("uRun cap tripped"),
+                )
+                self.sent.append(data)
+
+        socket = NoisyAliveSocket()
+        monkeypatch.setattr(service, "_websocket", socket)
+
+        await service._handle_session_updated({"type": "session.updated"})
+
+        # Every entry delivered exactly once — no duplicate append —
+        # the latch cleared so the session takes speech again, and both
+        # cap reports still reached the parent's error channel.
+        appends = [
+            message
+            for message in socket.sent
+            if json.loads(message)["type"] == "input_audio_buffer.append"
+        ]
+        assert len(appends) == 2
+        assert not service._pending_audio
+        assert not service._pending_overflow
+        assert pushed == ["Uncaught exception: uRun cap", "Uncaught exception: uRun cap"]
+        await service._send_audio(b"fresh")
+        assert not service._pending_audio
+
+    async def test_concurrent_session_error_still_fails_the_drain_step(self, monkeypatch):
+        # The exemption is deliberately narrow: an error the service
+        # cannot attribute — here a session-level failure the parent
+        # reports while the drain's send is in flight, with no exception
+        # payload to recognize — still fails the step, because the
+        # alternative is popping an entry whose delivery is in doubt.
+        # The entry stays queued (peeked, not popped), the latch keeps
+        # guarding the backlog, and the reconnect's ``session.updated``
+        # re-runs the drain and delivers every byte.
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_gate")
+        service = UrunSTTService()
+        service._sample_rate = 24_000
+        service._session_ready = False
+
+        pushed: list[str] = []
+
+        async def record_push_error(self, error_msg, **kwargs):
+            pushed.append(error_msg)
+
+        monkeypatch.setattr(FrameProcessor, "push_error", record_push_error)
+
+        chunk = b"a" * 1_000_000
+        for _ in range(2):
+            await service._send_audio(chunk)
+        with pytest.raises(RuntimeError, match="did not become ready"):
+            await service._send_audio(chunk)
+        assert service._pending_overflow
+
+        class DyingSessionSocket:
+            def __init__(self):
+                self.sent: list[str] = []
+
+            async def send(self, data):
+                # Mid-step, the receive task reports the session dying —
+                # the parent's disconnect notice carries no exception,
+                # which is the point: nothing to attribute by.
+                await service.push_error(error_msg="Websocket disconnected")
+                self.sent.append(data)
+
+        monkeypatch.setattr(service, "_websocket", DyingSessionSocket())
+
+        await service._handle_session_updated({"type": "session.updated"})
+
+        assert list(service._pending_audio) == [chunk, chunk]
+        assert service._pending_overflow
+        assert pushed == ["Websocket disconnected"]
+
+        # The reconnect delivers the queue — no byte lost, none doubled.
+        class AliveSocket:
+            def __init__(self):
+                self.sent: list[str] = []
+
+            async def send(self, data):
+                self.sent.append(data)
+
+        alive = AliveSocket()
+        monkeypatch.setattr(service, "_websocket", alive)
+        await service._handle_session_updated({"type": "session.updated"})
+        assert not service._pending_audio
+        assert not service._pending_overflow
+        appends = [
+            message
+            for message in alive.sent
+            if json.loads(message)["type"] == "input_audio_buffer.append"
+        ]
+        assert len(appends) == 2
 
 
 class TestInputEndDrain:

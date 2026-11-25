@@ -51,6 +51,18 @@ bridge a sub-second configuration window, so this only trips when the
 session is truly dead."""
 
 
+class _PendingAudioOverflowError(RuntimeError):
+    """Held-back audio passed its cap while the session was still dead.
+
+    Internal marker, not a new contract: it raises exactly like the
+    ``RuntimeError`` it always was, but ``push_error`` can tell it apart
+    from a transport failure — the parent reports it from the frame
+    task's context, possibly while the drain is awaiting its own send,
+    and it is by construction not a drain-step failure: the drain sends
+    through the parent, never through the held-back path that raises it.
+    """
+
+
 def _is_blank_model(value: object) -> bool:
     """Whether a model id is unusable: falsy, or empty after stripping.
 
@@ -305,19 +317,34 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         """Flag the transport failure the drain must not treat as delivery.
 
         Both supported Pipecat versions report a failed websocket send
-        through this hook and return without raising, so a completed
-        ``_send_audio``/``_commit_audio_buffer`` call is not proof the
-        bytes reached the server. The held-back-audio drain clears the
-        flag before its first step and checks it after every one, so a
-        step that failed keeps its entry queued. Errors pushed outside a
-        drain set the flag harmlessly; the next drain re-arms it.
+        through this hook, inline with the failing send, and return
+        without raising, so a completed ``_send_audio``/
+        ``_commit_audio_buffer`` call is not proof the bytes reached the
+        server. The held-back-audio drain clears the flag before its
+        first step and checks it after every one, so a step that failed
+        keeps its entry queued. Errors pushed outside a drain set the
+        flag harmlessly; the next drain re-arms it.
+
+        The flag must not blame a step for an error that is not its
+        own. While the drain awaits its send, the frame task can trip
+        the held-back cap, and the parent reports that exception
+        through this same hook from the frame task's context — where a
+        false flag would re-send the step's delivered bytes as
+        duplicate speech and leave the overflow latch set, wedging a
+        healthy session until a reconnect. That error is by
+        construction not a drain-step failure — the drain sends
+        through the parent, never through the held-back path that
+        raises it — so it is recognized by class and skipped for the
+        flag, while still flowing to the parent's error channel
+        unchanged.
 
         Args:
             error_msg: The error message, as the parent passes it.
             **kwargs: Parent-specific context (exception, category, ...),
                 forwarded unchanged.
         """
-        self._drain_step_failed = True
+        if not isinstance(kwargs.get("exception"), _PendingAudioOverflowError):
+            self._drain_step_failed = True
         await super().push_error(error_msg, **kwargs)
 
     async def _send_audio(self, audio: bytes):
@@ -339,14 +366,18 @@ class UrunSTTService(OpenAIRealtimeSTTService):
                 inside the parent's send (the package's 1.11 floor).
 
         Raises:
-            RuntimeError: If held-back audio has passed — or would pass —
+            _PendingAudioOverflowError: A ``RuntimeError`` — held-back
+                audio has passed — or would pass —
                 ``_PENDING_AUDIO_MAX_BYTES`` while the session is still
                 not configured — the session is dead, and failing loudly
                 beats silently discarding speech. The chunk is not
                 retained, and a latch keeps every further frame raising
                 the same error — even one that would fit — until the
                 queue drains, so continued input cannot grow the backlog
-                past the cap.
+                past the cap. Raised as its own subclass so
+                ``push_error`` can tell the frame task's cap failures
+                apart from the transport failures the drain must answer
+                for.
         """
         if not audio:
             return
@@ -356,7 +387,7 @@ class UrunSTTService(OpenAIRealtimeSTTService):
                 self._pending_audio_bytes + len(audio) > _PENDING_AUDIO_MAX_BYTES
             ):
                 self._pending_overflow = True
-                raise RuntimeError(
+                raise _PendingAudioOverflowError(
                     "uRun transcription session did not become ready; held-back "
                     f"audio passed the {_PENDING_AUDIO_MAX_BYTES}-byte cap and more "
                     "speech kept arriving. Failing instead of silently discarding "
@@ -404,7 +435,10 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         ``push_error`` and return without raising, so the drain checks
         the flag after every step and stops at the first failure,
         leaving the failed entry — and everything queued behind it —
-        queued. Every reconnect re-sends ``session.update``, whose
+        queued. The flag skips the held-back cap error (see
+        ``push_error``): a frame task tripping the cap mid-drain cannot
+        fail a step whose bytes went out. Every reconnect re-sends
+        ``session.update``, whose
         ``session.updated`` reply re-runs this drain, so a recovered
         session delivers the queue on its own; a session that never
         recovers leaves the queue to the input-end failure, which

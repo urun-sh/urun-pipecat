@@ -326,6 +326,30 @@ class TestRecordedCascade:
         played_first = conversation.recorded_audio.count(bytes([0x11]))
         assert played_first == int(3.0 * recorded.SAMPLE_RATE * 2)
 
+    async def test_recording_cut_mid_speech_still_gets_its_answer(self, cascade):
+        """A recording that ends mid-speech still gets its final: the VAD
+        controller force-stops speech once no audio has arrived for its
+        idle timeout, so the last utterance still ends as a turn — the
+        transcript and the answer arrive, and the run settles normally
+        instead of waiting for the failsafe."""
+        conversation = await recorded.run_recorded(_sine(1.0), cascade.config, vad_analyzer=_vad())
+
+        assert conversation.user_transcripts == ["What's the weather in Paris?"]
+        assert conversation.assistant_responses == ["It's sunny in Paris."]
+        played_first = conversation.recorded_audio.count(bytes([0x11]))
+        assert played_first == int(3.0 * recorded.SAMPLE_RATE * 2)
+
+    async def test_unsettled_run_raises_timeout_not_a_truncated_result(self, cascade, monkeypatch):
+        """A run that hits the failsafe deadline — here the deadline fires
+        while the bot is still answering — is a failed run:
+        run_recorded raises TimeoutError instead of returning the
+        truncated conversation as a success."""
+        monkeypatch.setattr(recorded, "END_FAILSAFE_SECS", 0.3)
+        with pytest.raises(TimeoutError, match="did not settle"):
+            await recorded.run_recorded(
+                _sine(1.0) + _silence(1.2), cascade.config, vad_analyzer=_vad()
+            )
+
     async def test_wrong_api_key_is_refused_by_every_lane(self, cascade):
         """A wrong key fails loudly and quickly: every lane refuses before
         any conversation happens."""

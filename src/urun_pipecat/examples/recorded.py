@@ -142,17 +142,21 @@ class _RecordedInputTransport(BaseInputTransport):
     The end of the recording is not the end of the run: the last utterance's
     VAD boundary commits its turn (and its answer) after the audio stops, so
     an EndFrame at feed end would tear the transcription session down
-    mid-turn. Instead the transport watches the speaking activity frames that
-    flow back up the pipeline and ends the run ``settle_secs`` after the last
-    of them — a graceful drain. The first pipeline error, or a run that never
+    mid-turn. The boundary still comes when the recording ends mid-speech:
+    the VAD controller force-stops speech once no audio has arrived for its
+    idle timeout, so the final utterance ends as a turn. The transport
+    watches the speaking activity frames that flow back up the pipeline and
+    ends the run ``settle_secs`` after the last of them — a graceful drain.
+    The first pipeline error, or a run that never
     settles within ``END_FAILSAFE_SECS`` of the recording ending, ends the
     run by cancelling the runner instead: a graceful EndFrame can wedge
     behind a blocked processor forever (Pipecat applies no end timeout),
     and the runner's cancel is the one end that cannot. The watcher keeps
     watching after a graceful end until the run is torn down — ``cleanup``,
     which every end reaches, cancels it — so a wedged drain still escalates
-    to the cancel at the deadline; the error re-raises out of
-    ``run_recorded``.
+    to the cancel at the deadline; the error re-raises out of ``run_recorded``,
+    and a deadline end raises ``TimeoutError`` there instead of handing
+    back the truncated conversation as a result.
 
     The graceful end goes through the worker's ``stop_when_done()`` rather
     than by pushing an EndFrame into the pipeline: an EndFrame that does not
@@ -180,6 +184,7 @@ class _RecordedInputTransport(BaseInputTransport):
         self._last_activity = time.monotonic()
         self._graceful_end = False
         self._fatal_error: str | None = None
+        self._timed_out = False
         self._watcher_task: asyncio.Task | None = None
         self._feed_task: asyncio.Task | None = None
 
@@ -274,6 +279,12 @@ class _RecordedInputTransport(BaseInputTransport):
                         "wire the transport to the runner's cancel() (see "
                         "run_recorded)"
                     )
+                if self._fatal_error is None:
+                    # The deadline, not an error, ended the run: mark it so
+                    # run_recorded raises TimeoutError once the runner has
+                    # torn the pipeline down, instead of returning the
+                    # truncated conversation as a result.
+                    self._timed_out = True
                 reason = self._fatal_error or (
                     f"recorded run did not settle within {END_FAILSAFE_SECS} s "
                     "of the recording ending"
@@ -399,6 +410,11 @@ class RecordedAudioTransport(BaseTransport):
     def fatal_error(self) -> str | None:
         """The first pipeline error the run observed, if any."""
         return self._input._fatal_error if self._input else None
+
+    @property
+    def timed_out(self) -> bool:
+        """Whether the run was ended by hitting the failsafe deadline."""
+        return self._input._timed_out if self._input else False
 
     def input(self) -> FrameProcessor:
         if not self._input:
@@ -555,6 +571,10 @@ async def run_recorded(
     conversation as text, and the model's reasoning as thought frames.
     ``audio`` is the recording's raw bytes — 16-bit mono PCM at 24 kHz,
     exactly what ``read_mono_pcm16_wav`` returns.
+
+    Raises ``RuntimeError`` on the first pipeline error, and
+    ``TimeoutError`` if the run hits the ``END_FAILSAFE_SECS`` deadline
+    instead of settling: a truncated run is never returned as a result.
     """
     transport, worker, _ = await build_recorded_pipeline(
         audio, config, vad_analyzer=vad_analyzer, settle_secs=settle_secs
@@ -571,6 +591,12 @@ async def run_recorded(
 
     if transport.fatal_error is not None:
         raise RuntimeError(transport.fatal_error)
+    if transport.timed_out:
+        raise TimeoutError(
+            f"recorded run did not settle within {END_FAILSAFE_SECS} s of the "
+            "recording ending; the conversation was cut short and is not a "
+            "result"
+        )
     return transport.conversation
 
 

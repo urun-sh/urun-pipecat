@@ -58,6 +58,40 @@ PARENT_URI = f"{URUN_REALTIME_URL}?intent=transcription"
 """The URI the parent's ``_connect_websocket`` builds from ``_base_url``."""
 
 
+async def _await_flush_hook(
+    hook_started: asyncio.Event, flush: "asyncio.Task", hook: str
+) -> None:
+    """Wait for a patched hook that a flush task is meant to reach.
+
+    The hook is raced against the flush so a failing case reports
+    promptly: a regression that settles the flush without ever
+    reaching the hook fails as soon as the flush settles, and one
+    that hangs it fails at the timeout. On failure the losing tasks
+    are cancelled and awaited first, so the case leaves nothing
+    running; on success the flush stays suspended inside the hook
+    for the test to release.
+    """
+    hook_wait = asyncio.create_task(hook_started.wait())
+    done, _ = await asyncio.wait(
+        {hook_wait, flush}, timeout=5.0, return_when=asyncio.FIRST_COMPLETED
+    )
+    if hook_wait in done:
+        return
+    for task in (hook_wait, flush):
+        task.cancel()
+    try:
+        if flush in done:
+            # Awaits the flush's own exception when it has one, so the
+            # reported failure is the real one.
+            flush.result()
+            raise AssertionError(
+                f"the flush returned without reaching the patched {hook}"
+            )
+        raise AssertionError(f"the flush hung before reaching the patched {hook}")
+    finally:
+        await asyncio.gather(hook_wait, flush, return_exceptions=True)
+
+
 async def _connect_via_override(service: UrunSTTService, monkeypatch) -> tuple:
     """Call the overridden ``_websocket_connect`` as the parent does.
 
@@ -481,18 +515,18 @@ class TestPreReadyAudioGate:
         flush = asyncio.create_task(
             service._handle_session_updated({"type": "session.updated"})
         )
+        await _await_flush_hook(commit_started, flush, "commit")
+
         try:
-            await asyncio.wait_for(commit_started.wait(), timeout=5.0)
-        except TimeoutError:
-            # A regression can make the flush return without ever
-            # reaching the patched commit. The wait is bounded so the
-            # suite reports that immediately instead of hanging.
-            assert flush.done(), "the flush hung before reaching the patched commit"
+            await service._send_audio(b"live")
+            commit_release.set()
             await flush
-            raise AssertionError("the flush returned without reaching the patched commit")
-        await service._send_audio(b"live")
-        commit_release.set()
-        await flush
+        except BaseException:
+            # The flush is still mid-commit in this window; a failure
+            # must not leave it running unobserved.
+            flush.cancel()
+            await asyncio.gather(flush, return_exceptions=True)
+            raise
 
         # Input end: the speech that arrived mid-commit is still
         # uncommitted, so it gets the input-end commit.
@@ -727,25 +761,25 @@ class TestInputEndDrain:
         flush = asyncio.create_task(
             service._handle_session_updated({"type": "session.updated"})
         )
-        try:
-            await asyncio.wait_for(send_started.wait(), timeout=5.0)
-        except TimeoutError:
-            # A regression can make the flush return without ever
-            # reaching the patched send. The wait is bounded so the
-            # suite reports that immediately instead of hanging.
-            assert flush.done(), "the flush hung before reaching the patched send"
-            await flush
-            raise AssertionError("the flush returned without reaching the patched send")
+        await _await_flush_hook(send_started, flush, "send")
 
         # Input end lands while the send is in flight; the queue still
         # holds the chunk, so the shutdown's drain window waits.
         stop_task = asyncio.create_task(service.stop(EndFrame()))
-        await asyncio.sleep(0.05)
-        assert not stop_task.done(), "the drain window must wait out the in-flight send"
+        try:
+            await asyncio.sleep(0.05)
+            assert not stop_task.done(), "the drain window must wait out the in-flight send"
 
-        send_release.set()
-        await flush
-        await stop_task
+            send_release.set()
+            await flush
+            await stop_task
+        except BaseException:
+            # A failure inside the window must not leave the drain or
+            # the flush running unobserved.
+            for task in (stop_task, flush):
+                task.cancel()
+            await asyncio.gather(stop_task, flush, return_exceptions=True)
+            raise
 
         # The send completed ahead of the teardown, the input-end commit
         # closed the turn, and the teardown ran last.

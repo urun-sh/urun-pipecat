@@ -36,6 +36,7 @@ from pipecat.frames.frames import (
     TranscriptionFrame,
     VADUserStoppedSpeakingFrame,
 )
+from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.openai.stt import OpenAIRealtimeSTTService
 from pipecat.services.websocket_service import WebsocketService
@@ -449,6 +450,57 @@ class TestPreReadyAudioGate:
 
         assert sent == [("append", b"first"), ("append", b"second")]
 
+    async def test_live_audio_during_a_deferred_commit_is_committed_at_input_end(
+        self, monkeypatch
+    ):
+        # Audio that arrives while a flush step is in flight must survive
+        # the step's bookkeeping. The entry stays queued until its send
+        # or commit completes, so the new speech queues behind it in
+        # order — and the commit's uncommitted-audio reset, computed
+        # once the commit returns, cannot clobber it back to False and
+        # leave it outside every later commit.
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_gate")
+        service = UrunSTTService()
+        sent = await self._capture_sends(service, monkeypatch)
+        service._session_ready = False
+
+        await service._send_audio(b"aa")
+        await service._commit_audio_buffer()
+
+        # The flush reaches the deferred boundary commit and suspends
+        # inside it; live audio arrives while the commit is in flight.
+        commit_started = asyncio.Event()
+        commit_release = asyncio.Event()
+
+        async def slow_commit(self):
+            sent.append(("commit", None))
+            commit_started.set()
+            await commit_release.wait()
+
+        monkeypatch.setattr(OpenAIRealtimeSTTService, "_commit_audio_buffer", slow_commit)
+        flush = asyncio.create_task(
+            service._handle_session_updated({"type": "session.updated"})
+        )
+        await commit_started.wait()
+        await service._send_audio(b"live")
+        commit_release.set()
+        await flush
+
+        # Input end: the speech that arrived mid-commit is still
+        # uncommitted, so it gets the input-end commit.
+        stopped = await TestInputEndDrain._capture_parent_stop(service, monkeypatch)
+        await service.stop(EndFrame())
+
+        assert sent == [
+            ("append", b"aa"),
+            ("commit", None),
+            ("append", b"live"),
+            ("commit", None),
+        ]
+        assert len(stopped) == 1
+        assert not service._pending_audio
+        assert not service._uncommitted_audio
+
     async def test_stalled_session_fails_loudly_instead_of_queueing_forever(self, monkeypatch):
         monkeypatch.setenv("URUN_API_KEY", "urun_sk_gate")
         service = UrunSTTService()
@@ -470,6 +522,42 @@ class TestPreReadyAudioGate:
             with pytest.raises(RuntimeError, match="did not become ready"):
                 await service._send_audio(chunk)
         assert service._pending_audio_bytes == held
+
+        # Once the cap has tripped, even a frame that would fit keeps
+        # raising: a session that overflowed is not a bucket the
+        # pipeline can keep topping up, and a small-enough chunk after
+        # the failure must not slide under a bytes-only check.
+        assert service._pending_overflow
+        with pytest.raises(RuntimeError, match="did not become ready"):
+            await service._send_audio(b"tiny")
+        assert service._pending_audio_bytes == held
+        assert sent == []
+
+    async def test_overflow_latch_clears_when_the_queue_drains(self, monkeypatch):
+        # The latch punishes a dead session, not a recovering one: once
+        # ``session.updated`` arrives and the queue drains, the failure
+        # state is gone — held-back speech flushes and new audio sends
+        # direct, with no lingering raise.
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_gate")
+        service = UrunSTTService()
+        sent = await self._capture_sends(service, monkeypatch)
+        service._session_ready = False
+
+        chunk = b"a" * 1_000_000
+        for _ in range(2):
+            await service._send_audio(chunk)
+        with pytest.raises(RuntimeError, match="did not become ready"):
+            await service._send_audio(chunk)
+        assert service._pending_overflow
+
+        await service._handle_session_updated({"type": "session.updated"})
+
+        assert not service._pending_overflow
+        assert sent == [("append", chunk), ("append", chunk)]
+
+        # The recovered session takes new speech the direct way.
+        await service._send_audio(b"fresh")
+        assert sent == [("append", chunk), ("append", chunk), ("append", b"fresh")]
 
 
 class TestInputEndDrain:
@@ -539,6 +627,52 @@ class TestInputEndDrain:
         assert sent == []
         assert service._pending_audio_bytes == len(b"aa")
 
+    async def test_input_end_during_a_flush_send_waits_for_the_send(self, monkeypatch):
+        # An input end that lands while the flush is mid-send must not
+        # see an empty queue: the chunk stays queued until its send
+        # completes — peeked, not popped — so the drain window waits
+        # for it instead of tearing the connection down under the
+        # in-flight audio and losing it.
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_gate")
+        service = UrunSTTService()
+        sent = await TestPreReadyAudioGate._capture_sends(service, monkeypatch)
+        stopped = await self._capture_parent_stop(service, monkeypatch)
+        service._session_ready = False
+
+        await service._send_audio(b"aa")
+
+        # The flush begins and suspends inside the queued append's send.
+        send_started = asyncio.Event()
+        send_release = asyncio.Event()
+
+        async def slow_send(self, audio):
+            sent.append(("append", audio))
+            send_started.set()
+            await send_release.wait()
+
+        monkeypatch.setattr(OpenAIRealtimeSTTService, "_send_audio", slow_send)
+        flush = asyncio.create_task(
+            service._handle_session_updated({"type": "session.updated"})
+        )
+        await send_started.wait()
+
+        # Input end lands while the send is in flight; the queue still
+        # holds the chunk, so the shutdown's drain window waits.
+        stop_task = asyncio.create_task(service.stop(EndFrame()))
+        await asyncio.sleep(0.05)
+        assert not stop_task.done(), "the drain window must wait out the in-flight send"
+
+        send_release.set()
+        await flush
+        await stop_task
+
+        # The send completed ahead of the teardown, the input-end commit
+        # closed the turn, and the teardown ran last.
+        assert sent == [("append", b"aa"), ("commit", None)]
+        assert len(stopped) == 1
+        assert not service._pending_audio
+        assert not service._uncommitted_audio
+
 
 class TestTranscriptFrames:
     async def test_recorded_event_sequence_yields_interim_then_final(self, monkeypatch):
@@ -600,6 +734,9 @@ class FakeUrunRealtimeServer:
     - On ``input_audio_buffer.commit`` the next scripted utterance streams
       back: its deltas, then the completed transcript. An exhausted
       script answers nothing, like a server with nothing buffered.
+    - With ``stall_session_updated`` set, the update is accepted but
+      never acknowledged — a session that never configures — so the
+      client's held-back speech meets the input-end drain window.
     """
 
     def __init__(self, *, model: str, api_key: str) -> None:
@@ -611,6 +748,7 @@ class FakeUrunRealtimeServer:
         self.commits = 0
         self.errors: list[dict] = []
         self.utterances: list[tuple[list[str], str]] = [(["Hello", " there"], "Hello there")]
+        self.stall_session_updated = False
         self._locked_plain = False
         self._server = None
 
@@ -676,7 +814,8 @@ class FakeUrunRealtimeServer:
                     )
                 else:
                     self.session_updates.append(event)
-                    await websocket.send(json.dumps({"type": "session.updated"}))
+                    if not self.stall_session_updated:
+                        await websocket.send(json.dumps({"type": "session.updated"}))
             elif kind == "input_audio_buffer.append":
                 if not self.session_updates:
                     self._locked_plain = True
@@ -740,6 +879,25 @@ async def _wait_until(predicate, tries: int = 20, delay: float = 0.05) -> None:
 def _bound_uri(server: FakeUrunRealtimeServer) -> str:
     """The upgrade URL the front door admits: intent and model bound."""
     return f"{server.url}?intent=transcription&model={quote(DEFAULT_URUN_STT_MODEL, safe='')}"
+
+
+class ErrorFrameObserver(BaseObserver):
+    """Collects ErrorFrames as they are pushed, before teardown can race.
+
+    An ErrorFrame pushed out of ``stop`` rides the pipeline while the
+    EndFrame's teardown is already cancelling tasks, so it can lose the
+    race to a collector at the pipeline's edge. Observers are called
+    inside the push itself, ahead of any queueing — the deterministic
+    place to assert the frame left the service.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.errors: list[ErrorFrame] = []
+
+    async def on_push_frame(self, data: FramePushed):
+        if isinstance(data.frame, ErrorFrame):
+            self.errors.append(data.frame)
 
 
 class TestEndToEndConsumer:
@@ -872,6 +1030,7 @@ class TestEndToEndConsumer:
             (["Hello", " there"], "Hello there"),
             (["Bye", " now"], "Bye now"),
         ]
+        observer = ErrorFrameObserver()
         service = UrunSTTService(
             api_key=realtime_server.api_key,
             base_url=realtime_server.url,
@@ -890,6 +1049,7 @@ class TestEndToEndConsumer:
             pipeline_params=PipelineParams(audio_in_sample_rate=24000),
             send_end_frame=True,
             start_timeout=5.0,
+            observers=[observer],
         )
 
         # The server saw both turns: the VAD boundary commit and the
@@ -903,6 +1063,9 @@ class TestEndToEndConsumer:
         finals = [f.text for f in down if isinstance(f, TranscriptionFrame)]
         assert finals in (["Hello there"], ["Hello there", "Bye now"])
         assert not any(isinstance(f, ErrorFrame) for f in up)
+        # The input-end commit closed the turn cleanly: the observer
+        # channel that carries drain failures stays empty on success.
+        assert observer.errors == []
 
     async def test_bad_key_refused_at_upgrade_surfaces_error_frame(self, realtime_server):
         service = UrunSTTService(
@@ -943,6 +1106,48 @@ class TestEndToEndConsumer:
         errors = [f for f in up if isinstance(f, ErrorFrame)]
         assert errors, "the unknown-model refusal must surface as an ErrorFrame, never silence"
         assert any("404" in (f.error or "") for f in errors)
+        assert not any(
+            isinstance(f, (InterimTranscriptionFrame, TranscriptionFrame)) for f in (*down, *up)
+        )
+
+    async def test_dead_session_at_input_end_surfaces_error_frame(
+        self, realtime_server, monkeypatch
+    ):
+        # A session that never configures holds every append back; past
+        # the input-end drain window the held-back speech is dropped,
+        # loudly. The raise out of stop only reaches a direct caller —
+        # pipelines log and drop it — so the drop must also surface as
+        # an ErrorFrame the pipeline observes before the teardown, while
+        # the pipeline still tears down normally.
+        monkeypatch.setattr("urun_pipecat.stt._INPUT_END_DRAIN_TIMEOUT", 0.2)
+        realtime_server.stall_session_updated = True
+        observer = ErrorFrameObserver()
+        audio = bytes(range(256)) * 4
+        service = UrunSTTService(
+            api_key=realtime_server.api_key,
+            base_url=realtime_server.url,
+        )
+
+        down, up = await run_test(
+            service,
+            frames_to_send=[
+                InputAudioRawFrame(audio=audio, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.1),
+            ],
+            pipeline_params=PipelineParams(audio_in_sample_rate=24000),
+            send_end_frame=True,
+            start_timeout=5.0,
+            observers=[observer],
+        )
+
+        # The session took the update but never configured, the speech
+        # never reached the server, and the drop was announced — never
+        # silence — through the frame the pipeline observes.
+        assert realtime_server.session_updates, "the stalled session still took the update"
+        assert realtime_server.appended_audio == []
+        assert realtime_server.commits == 0
+        assert observer.errors, "the drain failure must surface as an ErrorFrame, never silence"
+        assert any("did not become ready" in (f.error or "") for f in observer.errors)
         assert not any(
             isinstance(f, (InterimTranscriptionFrame, TranscriptionFrame)) for f in (*down, *up)
         )

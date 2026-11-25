@@ -20,7 +20,7 @@ from collections import deque
 from typing import Any, Literal
 from urllib.parse import quote
 
-from pipecat.frames.frames import EndFrame
+from pipecat.frames.frames import EndFrame, ErrorFrame
 from pipecat.services.openai.stt import OpenAIRealtimeSTTService, OpenAIRealtimeSTTSettings
 from pipecat.services.settings import STTSettings
 from pipecat.transcriptions.language import Language
@@ -202,6 +202,7 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         self._pending_audio: deque[bytes | None] = deque()
         self._pending_audio_bytes = 0
         self._uncommitted_audio = False
+        self._pending_overflow = False
 
         super().__init__(
             api_key=resolved_api_key,
@@ -300,25 +301,28 @@ class UrunSTTService(OpenAIRealtimeSTTService):
             audio: Raw audio bytes at 24 kHz.
 
         Raises:
-            RuntimeError: If queueing the chunk would pass
+            RuntimeError: If held-back audio has passed — or would pass —
                 ``_PENDING_AUDIO_MAX_BYTES`` while the session is still
                 not configured — the session is dead, and failing loudly
                 beats silently discarding speech. The chunk is not
-                retained, so continued input cannot grow the backlog
-                past the cap: every further frame raises the same error
-                until the session is torn down.
+                retained, and a latch keeps every further frame raising
+                the same error — even one that would fit — until the
+                queue drains, so continued input cannot grow the backlog
+                past the cap.
         """
         if not audio:
             return
         self._uncommitted_audio = True
         if not self._session_ready or self._pending_audio:
-            if self._pending_audio_bytes + len(audio) > _PENDING_AUDIO_MAX_BYTES:
+            if self._pending_overflow or (
+                self._pending_audio_bytes + len(audio) > _PENDING_AUDIO_MAX_BYTES
+            ):
+                self._pending_overflow = True
                 raise RuntimeError(
-                    "uRun transcription session did not become ready; holding "
-                    f"back {self._pending_audio_bytes + len(audio)} bytes of audio "
-                    f"would pass the {_PENDING_AUDIO_MAX_BYTES}-byte cap. Failing "
-                    "instead of silently discarding speech. Check the realtime "
-                    "endpoint and API key."
+                    "uRun transcription session did not become ready; held-back "
+                    f"audio passed the {_PENDING_AUDIO_MAX_BYTES}-byte cap and more "
+                    "speech kept arriving. Failing instead of silently discarding "
+                    "speech. Check the realtime endpoint and API key."
                 )
             self._pending_audio.append(audio)
             self._pending_audio_bytes += len(audio)
@@ -350,22 +354,32 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         holds new appends behind the queue until it is empty), and each
         ``None`` boundary marker commits right after the audio it
         closes, so every turn ends with every byte of its speech
-        committed — and turns never merge.
+        committed — and turns never merge. An entry leaves the queue
+        only once its send or commit has completed — it is peeked, not
+        popped, while in flight — so everything that keys off the queue
+        sees the truth: an input end that lands mid-flush waits for the
+        in-flight step instead of tearing down under it, and live audio
+        queues behind it in order rather than racing it. A queue that
+        drains also clears the overflow latch: the session works again,
+        and only a session that dies anew can trip the cap anew.
 
         Args:
             evt: The session updated event from the server.
         """
         await super()._handle_session_updated(evt)
         while self._pending_audio:
-            chunk = self._pending_audio.popleft()
+            chunk = self._pending_audio[0]
             if chunk is None:
                 await super()._commit_audio_buffer()
                 self._uncommitted_audio = any(
                     c is not None for c in self._pending_audio
                 )
+                self._pending_audio.popleft()
                 continue
-            self._pending_audio_bytes -= len(chunk)
             await super()._send_audio(chunk)
+            self._pending_audio.popleft()
+            self._pending_audio_bytes -= len(chunk)
+        self._pending_overflow = False
 
     async def stop(self, frame: EndFrame):
         """Commit trailing speech at input end, then tear down.
@@ -384,7 +398,11 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         configured — gets a short bounded window to flush and commit
         (``_INPUT_END_DRAIN_TIMEOUT``); past the window the teardown
         still runs, but the service then fails loudly rather than
-        dropping held-back speech in silence.
+        dropping held-back speech in silence: pipelines log and drop
+        errors raised out of ``stop``, so the failure also surfaces as
+        an ErrorFrame pushed before the teardown — where the pipeline
+        observes it — on top of the raise for direct callers. The
+        frame is not fatal: the pipeline tears down normally after it.
 
         Args:
             frame: The end frame triggering service shutdown.
@@ -392,12 +410,20 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         Raises:
             RuntimeError: If the drain window expired with audio still
                 held back — the session never configured, so the
-                held-back speech was dropped, loudly.
+                held-back speech was dropped, loudly. An ErrorFrame
+                carrying the same message is pushed first, so a
+                pipeline sees the drop even though it swallows the
+                raise.
         """
         failure = await self._flush_held_back_audio_at_input_end()
         if self._session_ready and not self._pending_audio and self._uncommitted_audio:
             self._uncommitted_audio = False
             await super()._commit_audio_buffer()
+        if failure is not None:
+            # Before the parent teardown: once it starts, sends and
+            # pushes are dropped. Not fatal — a cancelled pipeline
+            # still tears down cleanly after observing the drop.
+            await self.push_error_frame(ErrorFrame(error=failure))
         await super().stop(frame)
         if failure is not None:
             raise RuntimeError(failure)

@@ -119,6 +119,80 @@ pipelines:
   — the same pipeline over a recording: the input WAV is spoken into the
   pipeline at real time and the bot's reply is written back as a WAV, no
   microphone or room needed.
+- [`urun_pipecat/examples/colocated.py`](src/urun_pipecat/examples/colocated.py)
+  — the same pipeline, colocated onto one speech-to-speech session (next
+  section).
+
+## Colocated voice pipelines
+
+A standalone voice pipeline drives three network lanes — a realtime
+transcription session, a chat-completions stream, a speech synthesis
+call — so every turn pays three round trips and the three models sit on
+three serving stacks. uRun's `s2s` pool colocates all three on one GPU
+stack behind a single duplex session (the GPT-Live protocol on
+`/v1/live/sessions`): audio goes up one socket, transcripts and speech
+come back down it, and the models share one weights' memory instead of
+three HTTP lanes.
+
+`UrunColocated(pipeline)` moves a pipeline onto that session. Wrapping is
+recognition, not rewriting: build the standalone pipeline exactly as you
+already do, then wrap it before constructing the `PipelineWorker` (the
+worker runs the pipeline object it was constructed with):
+
+```python
+from urun_pipecat import UrunColocated, UrunColocationError
+
+try:
+    pipeline = UrunColocated(pipeline)  # same models, one session
+except UrunColocationError:
+    # The application owns the fallback. The library never degrades
+    # silently: on any refusal the original pipeline is untouched, so
+    # log the downgrade loudly and keep serving the same models on
+    # the standalone lanes (or re-raise — the choice is the app's).
+    logger.warning("colocation rejected; running the standalone pipeline")
+```
+
+The matcher reads the pipeline's behaviour — the models the services are
+plumbed to use and the hosts they point at — never their class names, so
+a pipeline of stock OpenAI-shaped services pointed at uRun wraps exactly
+as well as one using this package's services. It recognizes the voice
+shape `[transport input, STT, user aggregator, LLM, TTS, transport
+output, assistant aggregator]` and replaces the three services with one
+`UrunColocatedSession`; the transport processors and the two context
+aggregators (so your `LLMContext`) carry over unchanged. The session
+derives its URL from the chat/speech base (`https://host/v1` becomes
+`wss://host/v1/live/sessions`; override with the `sessions_url`
+argument), requires the same uRun API key, and connects when the
+pipeline runs — wrapping is offline-safe.
+
+A trio colocates when each model has a slot on the `s2s` pool:
+
+| Lane | Colocatable models (quantization suffix ignored) |
+| --- | --- |
+| STT | `parakeet-tdt-0.6b-v3`, `whisper-large-v3-turbo`, `qwen3-asr-1.7b` |
+| LLM | `qwen3.8-27b`, `gemma-4-12b`, `phonellm-mini-alpha-2-nvfp4` |
+| TTS | `qwen3-tts-1.7b-base`, `qwen3-tts-customvoice`, `qwen3-tts-voicedesign`, `kokoro-82m`, `breeze-tts-2` |
+
+An uncolocatable model, a different shape, or services pointing at
+different deployments raises `UrunColocationError` — the wrap never
+falls back on its own. What the colocated path does differently, it says
+at wrap time, loudly:
+
+- the session speaks the pool's configured default voice — the
+  standalone TTS `voice` setting has no effect on the colocated path;
+- tools registered on the context cannot be called by the colocated
+  engine, and pre-seeded context messages have no wire path to it (v1);
+- the pool does not yet consume the system instruction (v1) — it is
+  forwarded on the session start for when it does;
+- the session is duplex and turn detection is server-side: it responds
+  to spoken audio, and the local VAD/aggregators mirror the turns into
+  the context for bookkeeping.
+
+Run the colocated example (needs a Daily room):
+
+```bash
+python -m urun_pipecat.examples.colocated
+```
 
 ## Environment variables
 
@@ -130,16 +204,19 @@ pipelines:
 | `URUN_MODEL` | no | Chat model id; any id from `GET /v1/models`. |
 | `URUN_TTS_MODEL` | no | Speech model id. |
 | `URUN_STT_MODEL` | no | Transcription model id. |
-| `DAILY_ROOM_URL` | for the foundational example | Daily room URL for the voice pipeline. |
+| `DAILY_ROOM_URL` | for the foundational and colocated examples | Daily room URL for the voice pipeline. |
 | `DAILY_TOKEN` | no | Daily meeting token for the foundational example. |
 
 ## Running the examples
 
-Both examples build the same voice pipeline: Silero VAD and the three uRun
-services — the LLM (`UrunLLMService`), streaming STT (`UrunSTTService`
-over uRun's realtime transcription session, `nemotron-3.5-asr:fp16`; the
-pipeline's local VAD drives the commits), and TTS (`UrunTTSService`:
-`qwen3-tts-customvoice:bf16`, voice "Ryan", 24 kHz).
+The foundational and recorded examples build the same voice pipeline:
+Silero VAD and the three uRun services — the LLM (`UrunLLMService`),
+streaming STT (`UrunSTTService` over uRun's realtime transcription
+session, `nemotron-3.5-asr:fp16`; the pipeline's local VAD drives the
+commits), and TTS (`UrunTTSService`: `qwen3-tts-customvoice:bf16`, voice
+"Ryan", 24 kHz). The colocated example builds the same graph with the
+colocatable trio pinned (Parakeet TDT 0.6B v3 → Qwen3.8-27B → Qwen3-TTS)
+and wraps it with `UrunColocated` — see the colocation section above.
 
 ```bash
 pip install "urun-pipecat[example]"

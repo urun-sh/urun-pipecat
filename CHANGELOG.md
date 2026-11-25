@@ -61,8 +61,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   fakes of all three lanes; a separate env-gated seam (`URUN_E2E_DEV=1`)
   runs the identical flow against a real deployment, never in CI.
 - The examples ship inside the package
-  (`python -m urun_pipecat.examples.<name>`), so a plain wheel install is
-  enough to run them.
+  (`python -m urun_pipecat.examples.<name>`); running them takes the
+  `example` extra — `pip install "urun-pipecat[example]"` — which pulls in
+  the Daily and Silero dependencies the package itself does not.
 - Package skeleton (`pyproject.toml`, `src/` layout, `py.typed`), README,
   tests, and GitHub Actions CI (ruff + pytest on Python 3.11–3.13).
 

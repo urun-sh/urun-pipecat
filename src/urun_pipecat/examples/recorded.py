@@ -20,6 +20,10 @@ expects it: 16-bit mono 24 kHz PCM WAV. Convert anything else first, e.g.::
 
     ffmpeg -i input.wav -ar 24000 -ac 1 -c:a pcm_s16le input-24k.wav
 
+The pipeline resamples the recording internally to 16 kHz — Silero VAD
+accepts only 8 and 16 kHz — and the STT service resamples to the session's
+rate itself, so the strict 24 kHz contract is the only conversion involved.
+
 Environment variables (same set as the foundational example, minus the
 Daily ones): ``URUN_API_KEY`` (required), ``URUN_BASE_URL``,
 ``URUN_STT_BASE_URL``, ``URUN_MODEL``, ``URUN_TTS_MODEL``,
@@ -46,6 +50,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from pipecat.audio.utils import create_file_resampler
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
@@ -83,9 +88,18 @@ from pipecat.workers.runner import WorkerRunner
 from urun_pipecat.examples.config import SYSTEM_INSTRUCTION, ExampleConfig, build_services
 from urun_pipecat.examples.foundational import get_weather
 
+# The recording's rate — the realtime transcription session's too: the
+# strict WAV contract the example reads (and the rate uRun's TTS lane
+# produces, so TTS output works as an input recording).
 SAMPLE_RATE = 24000
-# 20 ms of mono PCM16, the chunk size Pipecat transports feed downstream.
-CHUNK_SAMPLES = int(SAMPLE_RATE * 0.02)
+# The rate the pipeline's input lane runs at. Silero VAD accepts only 8
+# and 16 kHz and analyzes the pipeline's input, so the recording is
+# resampled to this rate before it is fed; the STT service resamples to
+# the session's own rate itself, so nothing else changes.
+INPUT_SAMPLE_RATE = 16000
+# 20 ms of mono PCM16 at the input rate, the chunk size Pipecat
+# transports feed downstream.
+CHUNK_SAMPLES = int(INPUT_SAMPLE_RATE * 0.02)
 
 # After the last speaking activity on either side, the run waits this long
 # for more conversation before ending the pipeline. Live deployments with
@@ -121,19 +135,29 @@ class _RecordedInputTransport(BaseInputTransport):
     """Feeds the recording into the pipeline at speaking pace, and ends the
     run once the conversation it started has gone quiet.
 
+    The audio is the recording already resampled to ``INPUT_SAMPLE_RATE``
+    (see ``build_recorded_pipeline``), so every chunk is labeled and paced
+    at the rate of the bytes it carries.
+
     The end of the recording is not the end of the run: the last utterance's
     VAD boundary commits its turn (and its answer) after the audio stops, so
     an EndFrame at feed end would tear the transcription session down
     mid-turn. Instead the transport watches the speaking activity frames that
     flow back up the pipeline and ends the run ``settle_secs`` after the last
-    of them, with a failsafe deadline so a silent deployment cannot hang it.
-    The first pipeline error ends the run the same way; it re-raises out of
+    of them — a graceful drain. The first pipeline error, or a run that never
+    settles within ``END_FAILSAFE_SECS`` of the recording ending, ends the
+    run by cancelling the runner instead: a graceful EndFrame can wedge
+    behind a blocked processor forever (Pipecat applies no end timeout),
+    and the runner's cancel is the one end that cannot. The watcher keeps
+    watching after a graceful end until the run is torn down — ``cleanup``,
+    which every end reaches, cancels it — so a wedged drain still escalates
+    to the cancel at the deadline; the error re-raises out of
     ``run_recorded``.
 
-    The run is ended through the worker's ``stop_when_done()`` rather than by
-    pushing an EndFrame into the pipeline: an EndFrame that does not come
-    from the worker reaches the pipeline sink unobserved, and the worker that
-    should stop on it never learns the pipeline finished.
+    The graceful end goes through the worker's ``stop_when_done()`` rather
+    than by pushing an EndFrame into the pipeline: an EndFrame that does not
+    come from the worker reaches the pipeline sink unobserved, and the
+    worker that should stop on it never learns the pipeline finished.
     """
 
     _params: TransportParams
@@ -154,26 +178,41 @@ class _RecordedInputTransport(BaseInputTransport):
         self._bot_speaking = False
         self._input_done_at: float | None = None
         self._last_activity = time.monotonic()
-        self._ended = False
+        self._graceful_end = False
         self._fatal_error: str | None = None
+        self._watcher_task: asyncio.Task | None = None
+        self._feed_task: asyncio.Task | None = None
 
     async def start(self, frame: StartFrame):
         await super().start(frame)
         await self.set_transport_ready(frame)
-        self.create_task(self._end_when_settled())
+        self._watcher_task = self.create_task(self._end_when_settled())
         if self._audio:
-            self.create_task(self._feed())
+            self._feed_task = self.create_task(self._feed())
         else:
             self._input_done_at = time.monotonic()
+
+    async def cleanup(self):
+        # Teardown reaches the transport here on every end — graceful,
+        # failed, or failsafe — and with it the last chance to stop the
+        # watcher and a feed still draining. The base cleanup does not
+        # cancel create_task tasks (an override releases them), and a
+        # watcher left running would be reported as a dangling task at
+        # runner exit.
+        if self._watcher_task is not None:
+            await self.cancel_task(self._watcher_task)
+        if self._feed_task is not None:
+            await self.cancel_task(self._feed_task)
+        await super().cleanup()
 
     async def _feed(self):
         for offset in range(0, len(self._audio), CHUNK_SAMPLES * 2):
             chunk = self._audio[offset : offset + CHUNK_SAMPLES * 2]
             await self.push_audio_frame(
-                InputAudioRawFrame(audio=chunk, sample_rate=self.sample_rate, num_channels=1)
+                InputAudioRawFrame(audio=chunk, sample_rate=INPUT_SAMPLE_RATE, num_channels=1)
             )
             # Speak at real time so the VAD measures true turn boundaries.
-            await asyncio.sleep(len(chunk) / (self.sample_rate * 2))
+            await asyncio.sleep(len(chunk) / (INPUT_SAMPLE_RATE * 2))
         self._input_done_at = time.monotonic()
 
     async def process_frame(self, frame, direction: FrameDirection):
@@ -206,7 +245,7 @@ class _RecordedInputTransport(BaseInputTransport):
     async def _end_when_settled(self):
         while self._input_done_at is None and self._fatal_error is None:
             await asyncio.sleep(0.05)
-        while not self._ended:
+        while True:
             now = time.monotonic()
             failed = self._fatal_error is not None
             quiet = not self._user_speaking and not self._bot_speaking
@@ -219,8 +258,30 @@ class _RecordedInputTransport(BaseInputTransport):
                 self._input_done_at is not None
                 and now - self._input_done_at >= END_FAILSAFE_SECS
             )
-            if failed or settled or overdue:
-                self._ended = True
+            if failed or overdue:
+                # An abnormal end cannot trust a graceful EndFrame: a
+                # processor blocked on a dead session or a request that
+                # never answers would wedge it in place, and Pipecat applies
+                # no end timeout of its own. Cancel the runner — which
+                # force-cancels every worker and waits for them inside
+                # run() — so the run is bounded no matter what the pipeline
+                # is stuck on, and run_recorded's await of the runner is
+                # what holds that bound.
+                abort_run = self._transport.abort_run if self._transport else None
+                if abort_run is None:
+                    raise RuntimeError(
+                        "recorded run ended abnormally with no abort callback: "
+                        "wire the transport to the runner's cancel() (see "
+                        "run_recorded)"
+                    )
+                reason = self._fatal_error or (
+                    f"recorded run did not settle within {END_FAILSAFE_SECS} s "
+                    "of the recording ending"
+                )
+                await abort_run(reason=reason)
+                return
+            if settled and not self._graceful_end:
+                self._graceful_end = True
                 end_run = self._transport.end_run if self._transport else None
                 if end_run is None:
                     raise RuntimeError(
@@ -228,8 +289,11 @@ class _RecordedInputTransport(BaseInputTransport):
                         "transport to the worker's stop_when_done() (see "
                         "build_recorded_pipeline)"
                     )
+                # The normal end: a graceful drain. The watcher stays alive,
+                # so a wedged drain still escalates to the runner cancel at
+                # the deadline above — an earlier quiet decision cannot
+                # disarm the failsafe.
                 await end_run()
-                return
             await asyncio.sleep(0.05)
 
 
@@ -322,6 +386,10 @@ class RecordedAudioTransport(BaseTransport):
         self._input: _RecordedInputTransport | None = None
         self._output: _RecordedOutputTransport | None = None
         self.end_run: Callable[[], Awaitable[None]] | None = None
+        # Abnormal ends (a pipeline error, a run that never settles): a
+        # cancellation that cannot wedge behind a blocked processor. Wired
+        # to the runner's cancel() in run_recorded.
+        self.abort_run: Callable[..., Awaitable[None]] | None = None
 
     @property
     def conversation(self) -> RecordedConversation:
@@ -372,7 +440,23 @@ def write_mono_pcm16_wav(path: Path, pcm: bytes) -> None:
         wav.writeframes(pcm)
 
 
-def build_recorded_pipeline(
+async def _resample_to_input_rate(audio: bytes) -> bytes:
+    """Resample the 24 kHz recording to the pipeline's input rate.
+
+    Silero VAD accepts only 8 and 16 kHz and analyzes the pipeline's
+    input, so the input lane runs at 16 kHz; the STT service resamples to
+    the realtime session's own rate itself. Resampling here means every
+    chunk the transport feeds is labeled and paced at the rate of the
+    bytes it carries — the frame rate must match the audio, or the VAD
+    and STT hear speech at the wrong speed.
+    """
+    if not audio:
+        return audio
+    resampler = create_file_resampler()
+    return await resampler.resample(audio, SAMPLE_RATE, INPUT_SAMPLE_RATE)
+
+
+async def build_recorded_pipeline(
     audio: bytes,
     config: ExampleConfig,
     *,
@@ -382,10 +466,15 @@ def build_recorded_pipeline(
     """Construct the recorded-audio pipeline. Offline-safe: no network.
 
     Returns the recorded transport, the pipeline worker, and the LLM
-    context. ``vad_analyzer`` overrides the Silero default (the tests pass
-    a deterministic one). ``settle_secs`` is how long the pipeline stays up
-    after the last speaking activity, waiting for more conversation.
+    context. ``audio`` is the 24 kHz recording, resampled here to the
+    pipeline's input rate. ``vad_analyzer`` overrides the Silero default
+    (the tests pass a deterministic one). ``settle_secs`` is how long the
+    pipeline stays up after the last speaking activity, waiting for more
+    conversation.
     """
+    # The recording is 24 kHz; the pipeline's input lane runs at the VAD's
+    # rate, so resample once here and feed 16 kHz audio throughout.
+    audio = await _resample_to_input_rate(audio)
     transport = RecordedAudioTransport(
         audio,
         TransportParams(
@@ -393,6 +482,9 @@ def build_recorded_pipeline(
             audio_out_enabled=True,
             audio_in_passthrough=True,
             audio_out_sample_rate=SAMPLE_RATE,
+            # The input lane runs at the VAD's rate (Silero accepts only 8
+            # and 16 kHz); the recording was resampled to it above.
+            audio_in_sample_rate=INPUT_SAMPLE_RATE,
             # No trailing silence at run end: the input is a recording, so
             # there is nothing live to hold the mic open for.
             audio_out_end_silence_secs=0,
@@ -461,13 +553,20 @@ async def run_recorded(
 
     Returns what the run observed: the bot's speech, both sides of the
     conversation as text, and the model's reasoning as thought frames.
+    ``audio`` is the recording's raw bytes — 16-bit mono PCM at 24 kHz,
+    exactly what ``read_mono_pcm16_wav`` returns.
     """
-    transport, worker, _ = build_recorded_pipeline(
+    transport, worker, _ = await build_recorded_pipeline(
         audio, config, vad_analyzer=vad_analyzer, settle_secs=settle_secs
     )
 
     runner = WorkerRunner()
     await runner.add_workers(worker)
+    # Abnormal ends — a pipeline error, a run that never settles — cancel
+    # the runner rather than draining an EndFrame a blocked processor
+    # would wedge on: the runner force-cancels every worker and waits for
+    # them inside run(), which is what bounds this function.
+    transport.abort_run = runner.cancel
     await runner.run()
 
     if transport.fatal_error is not None:

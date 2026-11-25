@@ -165,9 +165,9 @@ class CascadeServer:
         reply = self.replies.pop(0)
         response = web.StreamResponse(headers={"Content-Type": "audio/pcm"})
         await response.prepare(request)
-        # Stream like the hosted lane: 20 ms chunks, the client emits one
-        # audio frame per chunk.
-        chunk_len = recorded.CHUNK_SAMPLES * 2
+        # Stream like the hosted lane: 20 ms chunks of the 24 kHz speech,
+        # the client emits one audio frame per chunk.
+        chunk_len = int(recorded.SAMPLE_RATE * 0.02) * 2
         remaining = int(reply.seconds * recorded.SAMPLE_RATE * 2)
         while remaining:
             n = min(chunk_len, remaining)
@@ -251,9 +251,11 @@ def _two_turn_input() -> bytes:
 
 def _vad() -> ThresholdVAD:
     # start_secs/stop_secs are kept close to Silero's defaults so the
-    # fixture measures the same boundaries the shipped example does.
+    # fixture measures the same boundaries the shipped example does. The
+    # VAD analyzes the pipeline's input lane, which runs at the resampled
+    # input rate, not the recording's rate.
     return ThresholdVAD(
-        sample_rate=recorded.SAMPLE_RATE,
+        sample_rate=recorded.INPUT_SAMPLE_RATE,
         params=VADParams(confidence=0.5, start_secs=0.16, stop_secs=0.24, min_volume=0.0),
     )
 
@@ -300,15 +302,17 @@ class TestRecordedCascade:
             "It's raining in London.",
         ]
 
-        # The interruption cut the first answer mid-speech — far less than
-        # its full 3 s was played — while the second answer, spoken after
-        # the user finished, played in full.
+        # The interruption cut the first answer mid-speech: at true input
+        # pacing the second utterance is detected roughly a quarter of the
+        # way into the 3 s answer, so the bounds pin only that the answer
+        # had begun (not nothing) and was cut (not all of it). The second
+        # answer, spoken after the user finished, played in full.
         played_first = conversation.recorded_audio.count(bytes([0x11]))
         played_second = conversation.recorded_audio.count(bytes([0x22]))
         full_first = int(3.0 * recorded.SAMPLE_RATE * 2)
         full_second = int(2.0 * recorded.SAMPLE_RATE * 2)
         assert played_second == full_second
-        assert 0.3 * full_first < played_first < 0.85 * full_first
+        assert 0.2 * full_first < played_first < 0.85 * full_first
 
     async def test_single_turn_answers_without_interruption(self, cascade):
         """One utterance and a quiet tail: the answer plays in full, the

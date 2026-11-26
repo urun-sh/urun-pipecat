@@ -1,0 +1,799 @@
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+"""Tests for UrunRealtimeVoiceService.
+
+``TestConstruction`` pins the loud construction-time failures and the
+defaults; ``TestAdapter`` pins the event adapter in isolation — the alias
+rewrite, the unmodeled-event drop, and the floor's response-shape fill.
+``TestWire`` drives the service end to end through a real pipeline and a
+real local WebSocket server speaking uRun's voice-agent wire, so a contract
+change on either side of the wire fails here rather than in a customer's
+pipeline.
+"""
+
+import asyncio
+import base64
+import json
+import struct
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+from pipecat.frames.frames import (
+    ErrorFrame,
+    InputAudioRawFrame,
+    LLMFullResponseEndFrame,
+    ProposedUserStartedSpeakingFrame,
+    ProposedUserStoppedSpeakingFrame,
+    TTSAudioRawFrame,
+    TTSTextFrame,
+)
+from pipecat.pipeline.worker import PipelineParams
+from pipecat.tests.utils import SleepFrame, run_test
+from websockets.asyncio.server import serve as websocket_serve
+from websockets.datastructures import Headers
+from websockets.http11 import Response
+
+from urun_pipecat import (
+    DEFAULT_URUN_VOICE_MODEL,
+    URUN_REALTIME_URL,
+    UrunRealtimeVoiceService,
+)
+from urun_pipecat.voice import (
+    _RESPONSE_REQUIRES_FULL_SHAPE,
+    _downmix_to_mono,
+    _fill_response_shape,
+    _ServerEventAdapter,
+)
+
+TEST_KEY = "urun_sk_test"
+
+# A 40 ms chunk of mono PCM16 at 24 kHz — the session's input rate, so the
+# pipeline sends it verbatim on both supported Pipecat versions.
+AUDIO_CHUNK = bytes(range(256)) * 4
+SILENCE_CHUNK = b"\x00\x00" * 192
+
+# A scripted agent turn: a distinct audio byte pattern so the played output
+# can be attributed, and a transcript in two deltas.
+TURN_AUDIO = bytes([255, 128, 0, 127]) * 12
+TURN_TEXT_DELTAS = ["Hello", " there"]
+TURN_TEXT = "".join(TURN_TEXT_DELTAS)
+
+
+async def _wait_until(predicate, tries: int = 20, delay: float = 0.05) -> None:
+    """Give the server's coroutine a beat to record what it received.
+
+    The server records events in its own task; assertions about them run
+    in the test's, which can land first after a teardown.
+    """
+    for _ in range(tries):
+        if predicate():
+            return
+        await asyncio.sleep(delay)
+
+
+@pytest.fixture
+async def voice_server():
+    """uRun's voice-agent realtime session, as a real local WebSocket server."""
+    server = await FakeUrunVoiceServer(model=DEFAULT_URUN_VOICE_MODEL, api_key=TEST_KEY).start()
+    yield server
+    await server.close()
+
+
+class FakeUrunVoiceServer:
+    """A real local WebSocket server speaking uRun's voice-agent wire.
+
+    The front door refuses before the upgrade completes: a bearer key other
+    than the bound one answers 401, a model other than the bound one answers
+    404 — the refusals a consumer must observe, never silence. A session that
+    upgrades is driven end to end, under the rules the hosted session keeps:
+
+    - ``session.created`` on connect; a ``session.update`` that names a model
+      is refused with a typed error and no ``session.updated`` — the session
+      is already bound to the model on its connect URL.
+    - ``input_audio_buffer.append`` accepted continuously, silence included;
+      the first append starts the scripted agent turn.
+    - The turn streams the server VAD events, the output audio deltas (the
+      legacy alias when ``legacy_alias`` is set), the output audio transcript
+      deltas, and ``response.done`` with usage.
+    - An unmodeled event before the turn when ``inject_unknown`` is set —
+      the capacity-admission event a consumer must survive.
+    - A typed error event before the turn when ``pending_error`` is set.
+    - The connection closes after the turn when ``close_after_turn`` is set,
+      like a session the server ended.
+    """
+
+    def __init__(self, *, model: str, api_key: str) -> None:
+        self.model = model
+        self.api_key = api_key
+        self.upgrades: list[dict] = []
+        self.session_updates: list[dict] = []
+        self.appended_audio: list[bytes] = []
+        self.legacy_alias = False
+        self.inject_unknown = False
+        self.pending_error: dict | None = None
+        self.close_after_turn = False
+        self.closed = False
+        self._server = None
+        self._connections: list = []
+
+    async def start(self) -> "FakeUrunVoiceServer":
+        self._server = await websocket_serve(
+            self._session, "127.0.0.1", 0, process_request=self._admit
+        )
+        return self
+
+    @property
+    def url(self) -> str:
+        host, port = self._server.sockets[0].getsockname()[:2]
+        return f"ws://{host}:{port}/v1/realtime"
+
+    async def close(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+
+    async def _admit(self, connection, request) -> Response | None:
+        """The front door: record the upgrade attempt, refuse the bad ones."""
+        query = {key: value[0] for key, value in parse_qs(urlparse(request.path).query).items()}
+        auth = request.headers.get("Authorization")
+        self.upgrades.append({"auth": auth, "model": query.get("model")})
+        if auth != f"Bearer {self.api_key}":
+            return Response(401, "Unauthorized", Headers(), b"{}")
+        if query.get("model") != self.model:
+            return Response(404, "Not Found", Headers(), b"{}")
+        return None
+
+    async def _session(self, websocket) -> None:
+        self._connections.append(websocket)
+        try:
+            await websocket.send(
+                json.dumps(
+                    {
+                        "type": "session.created",
+                        "event_id": "srv_session_created",
+                        "session": {"id": "sess", "model": self.model},
+                    }
+                )
+            )
+            async for raw in websocket:
+                event = json.loads(raw)
+                kind = event.get("type")
+                if kind == "session.update":
+                    session = event.get("session") or {}
+                    if "model" in session:
+                        await self._refuse_update(
+                            websocket,
+                            "session.model",
+                            "the session is bound to its model at upgrade time; a session.update "
+                            "must not name one",
+                        )
+                    else:
+                        self.session_updates.append(event)
+                        await websocket.send(
+                            json.dumps(
+                                {
+                                    "type": "session.updated",
+                                    "event_id": "srv_session_updated",
+                                    "session": session,
+                                }
+                            )
+                        )
+                elif kind == "input_audio_buffer.append":
+                    self.appended_audio.append(base64.b64decode(event["audio"]))
+                    await self._emit_turn(websocket)
+        finally:
+            # The handler ends only when the client disconnects or the
+            # server closed the socket itself.
+            self.closed = True
+
+    async def _emit_turn(self, websocket) -> None:
+        """Emit one scripted agent turn: server VAD, audio, transcript, done."""
+        if self.inject_unknown:
+            # The capacity-admission event Pipecat has no model for.
+            await websocket.send(json.dumps({"type": "session.queued", "event_id": "srv_queued"}))
+        if self.pending_error is not None:
+            await websocket.send(json.dumps(self.pending_error))
+            self.pending_error = None
+            return
+        item_id = "item1"
+        response_id = "resp1"
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "input_audio_buffer.speech_started",
+                    "event_id": "srv_speech_started",
+                    "audio_start_ms": 0,
+                    "item_id": item_id,
+                }
+            )
+        )
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "input_audio_buffer.speech_stopped",
+                    "event_id": "srv_speech_stopped",
+                    "audio_end_ms": 200,
+                    "item_id": item_id,
+                }
+            )
+        )
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "response.created",
+                    "event_id": "srv_response_created",
+                    "response": {"id": response_id},
+                }
+            )
+        )
+        audio_type = "response.audio.delta" if self.legacy_alias else "response.output_audio.delta"
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": audio_type,
+                    "event_id": "srv_audio_delta",
+                    "response_id": response_id,
+                    "item_id": item_id,
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": base64.b64encode(TURN_AUDIO).decode(),
+                }
+            )
+        )
+        for index, delta in enumerate(TURN_TEXT_DELTAS):
+            await websocket.send(
+                json.dumps(
+                    {
+                        "type": "response.output_audio_transcript.delta",
+                        "event_id": f"srv_transcript_delta_{index}",
+                        "response_id": response_id,
+                        "item_id": item_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "delta": delta,
+                    }
+                )
+            )
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "response.done",
+                    "event_id": "srv_response_done",
+                    "response": {
+                        "id": response_id,
+                        "object": "realtime.response",
+                        "status": "completed",
+                        "status_details": None,
+                        "output": [],
+                        "usage": {
+                            "input_tokens": 12,
+                            "output_tokens": 7,
+                            "total_tokens": 19,
+                            "input_token_details": {},
+                            "output_token_details": {},
+                        },
+                    },
+                }
+            )
+        )
+        if self.close_after_turn:
+            await websocket.close()
+
+    async def _refuse_update(self, websocket, param: str, message: str) -> None:
+        error = {
+            "type": "error",
+            "event_id": "srv_error",
+            "error": {"type": "invalid_request_error", "param": param, "message": message},
+        }
+        await websocket.send(json.dumps(error))
+
+
+class TestConstruction:
+    """The loud construction-time failures and the defaults."""
+
+    async def test_missing_api_key_raises_at_construction(self, monkeypatch):
+        monkeypatch.delenv("URUN_API_KEY", raising=False)
+        with pytest.raises(ValueError, match="api_key"):
+            UrunRealtimeVoiceService()
+
+    async def test_api_key_from_env(self, monkeypatch):
+        monkeypatch.setenv("URUN_API_KEY", TEST_KEY)
+        service = UrunRealtimeVoiceService()
+        assert service.api_key == TEST_KEY
+
+    async def test_api_key_argument_wins_over_env(self, monkeypatch):
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_env")
+        service = UrunRealtimeVoiceService(api_key=TEST_KEY)
+        assert service.api_key == TEST_KEY
+
+    async def test_defaults(self):
+        service = UrunRealtimeVoiceService(api_key=TEST_KEY)
+        # The model rides the connect URL: the parent appends it as a query
+        # parameter, so the endpoint binds the session to it at upgrade time.
+        assert service.base_url == f"{URUN_REALTIME_URL}?model={DEFAULT_URUN_VOICE_MODEL}"
+        assert service._settings.model == DEFAULT_URUN_VOICE_MODEL
+
+    async def test_model_argument_wins(self):
+        service = UrunRealtimeVoiceService(api_key=TEST_KEY, model="other-voice-agent")
+        assert service._settings.model == "other-voice-agent"
+
+    async def test_blank_model_raises_at_construction(self):
+        with pytest.raises(ValueError, match="model"):
+            UrunRealtimeVoiceService(api_key=TEST_KEY, model="  ")
+
+    async def test_settings_delta_cures_a_blank_model_argument(self):
+        # The resolved model is what connects: the ``model`` argument
+        # overlaid with the settings delta, and the delta wins. A blank
+        # argument under a valid delta resolves to the delta's model —
+        # only a blank resolved model raises.
+        service = UrunRealtimeVoiceService(
+            api_key=TEST_KEY,
+            model="  ",
+            settings=UrunRealtimeVoiceService.Settings(model="delta-voice-agent"),
+        )
+        assert service._settings.model == "delta-voice-agent"
+
+    async def test_blank_model_from_settings_raises_at_construction(self):
+        with pytest.raises(ValueError, match="model"):
+            UrunRealtimeVoiceService(
+                api_key=TEST_KEY,
+                settings=UrunRealtimeVoiceService.Settings(model="  "),
+            )
+
+    async def test_settings_delta_wins(self):
+        service = UrunRealtimeVoiceService(
+            api_key=TEST_KEY,
+            settings=UrunRealtimeVoiceService.Settings(model="delta-voice-agent"),
+        )
+        assert service._settings.model == "delta-voice-agent"
+
+
+class TestDownmix:
+    """The mono downmix in isolation: what a multichannel frame becomes."""
+
+    def test_mono_audio_is_returned_unchanged(self):
+        audio = bytes(range(256))
+        assert _downmix_to_mono(audio, 1) is audio
+
+    def test_stereo_frames_are_averaged(self):
+        # Each output sample is the average of the frame's channels, so a
+        # centered stereo capture keeps its level: (100 + 200) // 2 = 150.
+        stereo = struct.pack("<4h", 100, 200, -100, -200)
+        assert _downmix_to_mono(stereo, 2) == struct.pack("<2h", 150, -150)
+
+    def test_three_channels_are_averaged(self):
+        channels = struct.pack("<3h", 100, 200, 300)
+        assert _downmix_to_mono(channels, 3) == struct.pack("<1h", 200)
+
+    def test_an_incomplete_final_frame_is_dropped(self):
+        # Three mono samples of a stereo frame: the trailing half-frame has
+        # no pair to average, so it is dropped rather than shifted.
+        stereo = struct.pack("<3h", 100, 200, -100)
+        assert _downmix_to_mono(stereo, 2) == struct.pack("<1h", 150)
+
+
+class TestAdapter:
+    """The event adapter in isolation: what it rewrites, drops, and fills."""
+
+    def _adapt(self, raw: dict) -> dict | None:
+        adapter = _ServerEventAdapter(None)
+        message = adapter._adapt(json.dumps(raw))
+        return json.loads(message) if message is not None else None
+
+    def test_legacy_audio_alias_is_rewritten(self):
+        raw = {
+            "type": "response.audio.delta",
+            "event_id": "e",
+            "response_id": "resp",
+            "item_id": "item",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": base64.b64encode(TURN_AUDIO).decode(),
+        }
+        adapted = self._adapt(raw)
+        assert adapted["type"] == "response.output_audio.delta"
+        assert adapted["delta"] == raw["delta"]
+
+    def test_unmodeled_event_is_dropped(self):
+        assert self._adapt({"type": "session.queued", "event_id": "e"}) is None
+
+    def test_unparseable_message_is_dropped(self):
+        adapter = _ServerEventAdapter(None)
+        assert adapter._adapt("not json") is None
+
+    def test_thin_response_is_adapted_to_the_installed_model(self):
+        # The current version's Response model has every field defaulted, so
+        # the fill never engages and the event passes through untouched; the
+        # floor's model requires the fields, so the fill completes them. The
+        # event must parse on the installed version either way.
+        raw = {
+            "type": "response.done",
+            "event_id": "e",
+            "response": {"id": "resp"},
+        }
+        adapted = self._adapt(raw)
+        from pipecat.services.openai.realtime import events
+
+        events.parse_server_event(json.dumps(adapted))
+        if _RESPONSE_REQUIRES_FULL_SHAPE:
+            assert adapted["response"]["object"] == "realtime.response"
+            assert adapted["response"]["output"] == []
+        else:
+            assert adapted["response"] == {"id": "resp"}
+
+    def test_floor_shape_fill_completes_a_thin_response(self):
+        raw = {
+            "type": "response.done",
+            "event_id": "e",
+            "response": {"id": "resp"},
+        }
+        assert _fill_response_shape(raw) is True
+        filled = raw["response"]
+        assert filled["object"] == "realtime.response"
+        assert filled["status"] == "completed"
+        assert filled["status_details"] is None
+        assert filled["output"] == []
+        # The parent reads the usage block unguarded, so the fill must
+        # complete it with the blocks the floor's model requires — parsed
+        # here against the installed model, whichever shape that is.
+        from pipecat.services.openai.realtime import events
+
+        events.parse_server_event(json.dumps(raw))
+
+    def test_floor_shape_fill_completes_a_null_usage(self):
+        # A present-but-null field is as fatal to the floor as a missing one:
+        # a ``usage: null`` parses, then the floor's unguarded usage read
+        # crashes on it. The fill must replace it too.
+        raw = {
+            "type": "response.done",
+            "event_id": "e",
+            "response": {
+                "id": "resp",
+                "object": "realtime.response",
+                "status": "completed",
+                "status_details": None,
+                "output": [],
+                "usage": None,
+            },
+        }
+        assert _fill_response_shape(raw) is True
+        filled = raw["response"]
+        assert filled["usage"]["input_tokens"] == 0
+        assert filled["usage"]["input_token_details"] == {}
+        assert filled["usage"]["output_token_details"] == {}
+        from pipecat.services.openai.realtime import events
+
+        events.parse_server_event(json.dumps(raw))
+
+    def test_fill_leaves_a_complete_response_alone(self):
+        raw = {
+            "type": "response.done",
+            "event_id": "e",
+            "response": {
+                "id": "resp",
+                "object": "realtime.response",
+                "status": "completed",
+                "status_details": None,
+                "output": [],
+                "usage": {
+                    "input_tokens": 1,
+                    "output_tokens": 1,
+                    "total_tokens": 2,
+                    "input_token_details": {},
+                    "output_token_details": {},
+                },
+            },
+        }
+        assert _fill_response_shape(raw) is False
+
+    def test_floor_shape_fill_completes_a_partial_usage(self):
+        # A present-but-partial usage block is as fatal to the floor as a
+        # missing one: the floor's ``Usage`` model requires every key, so a
+        # ``response.done`` carrying half of one fails to parse and the
+        # turn-end signal is lost. The fill must keep the server's counts
+        # and add only the missing keys.
+        raw = {
+            "type": "response.done",
+            "event_id": "e",
+            "response": {
+                "id": "resp",
+                "object": "realtime.response",
+                "status": "completed",
+                "status_details": None,
+                "output": [],
+                "usage": {"total_tokens": 3},
+            },
+        }
+        assert _fill_response_shape(raw) is True
+        filled = raw["response"]["usage"]
+        assert filled["total_tokens"] == 3
+        assert filled["input_tokens"] == 0
+        assert filled["output_tokens"] == 0
+        assert filled["input_token_details"] == {}
+        assert filled["output_token_details"] == {}
+        from pipecat.services.openai.realtime import events
+
+        events.parse_server_event(json.dumps(raw))
+
+    def test_floor_shape_fill_completes_a_failed_response(self):
+        # The floor's handler reads ``status_details["error"]["message"]``
+        # unguarded when a response failed, so a failed response without the
+        # block would crash the receive loop and leave the session dead. The
+        # fill must give the handler a message to surface.
+        raw = {
+            "type": "response.done",
+            "event_id": "e",
+            "response": {"id": "resp", "status": "failed"},
+        }
+        assert _fill_response_shape(raw) is True
+        filled = raw["response"]
+        assert filled["status_details"]["error"]["message"]
+        from pipecat.services.openai.realtime import events
+
+        events.parse_server_event(json.dumps(raw))
+
+
+async def _run_voice_test(server, *, frames_to_send, **kwargs):
+    """Run the service through a real pipeline against the local server."""
+    service = UrunRealtimeVoiceService(api_key=server.api_key, base_url=server.url)
+    return await run_test(
+        service,
+        frames_to_send=frames_to_send,
+        # The pipeline runs at the session's PCM rate, so the audio
+        # reaches the server verbatim, no resampler engaged on either
+        # supported Pipecat version.
+        pipeline_params=PipelineParams(audio_in_sample_rate=24000),
+        start_timeout=5.0,
+        **kwargs,
+    )
+
+
+class TestWire:
+    """The service end to end against a real local voice-agent server."""
+
+    async def test_agent_turn_plays_audio_and_transcript(self, voice_server):
+        down, up = await _run_voice_test(
+            voice_server,
+            frames_to_send=[
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                # A beat for the scripted turn to reach the receive loop
+                # before EndFrame tears the pipeline down.
+                SleepFrame(sleep=0.5),
+            ],
+        )
+
+        # The upgrade carried the org key as a bearer and the bound model on
+        # the URL — uRun binds the session to it at upgrade time.
+        (attempt,) = voice_server.upgrades
+        assert attempt["auth"] == f"Bearer {TEST_KEY}"
+        assert attempt["model"] == DEFAULT_URUN_VOICE_MODEL
+
+        # The session was configured over the wire, exactly once, without a
+        # model — the fake refuses an update naming one, so the fact this
+        # update was accepted proves the strip happened.
+        (update,) = voice_server.session_updates
+        assert update["type"] == "session.update"
+        assert "model" not in update["session"]
+
+        # The audio reached the server continuously, silence included.
+        assert voice_server.appended_audio == [AUDIO_CHUNK]
+
+        # The agent's speech arrived as audio frames at the session's rate.
+        audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
+        assert [f.audio for f in audio_frames] == [TURN_AUDIO]
+        assert all(f.sample_rate == 24000 for f in audio_frames)
+        assert all(f.num_channels == 1 for f in audio_frames)
+
+        # The agent's transcript arrived as text frames.
+        text_frames = [f for f in down if isinstance(f, TTSTextFrame)]
+        assert "".join(f.text for f in text_frames) == TURN_TEXT
+
+        # The response closed the turn.
+        assert any(isinstance(f, LLMFullResponseEndFrame) for f in down)
+
+        # The server VAD events surfaced as the proposed turn frames.
+        assert any(isinstance(f, ProposedUserStartedSpeakingFrame) for f in down)
+        assert any(isinstance(f, ProposedUserStoppedSpeakingFrame) for f in down)
+
+        # A clean run surfaces no error upstream.
+        assert not any(isinstance(f, ErrorFrame) for f in up)
+
+    async def test_silence_is_sent_continuously(self, voice_server):
+        # The endpoint does its own turn detection: the pipeline sends
+        # whatever the mic captures, silence included, so the server's VAD
+        # hears it. A silent chunk is sent exactly like a loud one.
+        await _run_voice_test(
+            voice_server,
+            frames_to_send=[
+                InputAudioRawFrame(audio=SILENCE_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+        assert voice_server.appended_audio == [SILENCE_CHUNK]
+
+    async def test_audio_from_another_rate_is_resampled(self, voice_server):
+        # The session takes 24 kHz mono, but a transport can capture at any
+        # rate. The service resamples to the session's rate before sending —
+        # the floor parent sends the frame verbatim, so without this the
+        # audio would reach the session mispitched. The chunk is 1024
+        # samples at 48 kHz, so it arrives as 512 samples at 24 kHz: the
+        # same duration, at the session's rate.
+        chunk_48k = bytes(2048)
+        await _run_voice_test(
+            voice_server,
+            frames_to_send=[
+                InputAudioRawFrame(audio=chunk_48k, sample_rate=48000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+        (sent,) = voice_server.appended_audio
+        assert len(sent) == len(AUDIO_CHUNK)
+        assert sent != chunk_48k
+
+    async def test_stereo_audio_is_downmixed(self, voice_server):
+        # The session takes mono PCM, but a transport can capture interleaved
+        # stereo. The service averages the channels before sending — the
+        # floor parent sends the frame verbatim, so without this one second
+        # of stereo would reach the session as two seconds of wrong audio.
+        left_samples = [1000] * 192
+        right_samples = [-1000] * 192
+        stereo = b"".join(
+            struct.pack("<2h", lv, rv) for lv, rv in zip(left_samples, right_samples)
+        )
+        await _run_voice_test(
+            voice_server,
+            frames_to_send=[
+                InputAudioRawFrame(audio=stereo, sample_rate=24000, num_channels=2),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+        (sent,) = voice_server.appended_audio
+        # The channels cancel to silence: a centered stereo capture keeps
+        # its level, and the session receives half the bytes, mono.
+        assert sent == b"\x00\x00" * 192
+        assert len(sent) == len(stereo) // 2
+
+    async def test_legacy_audio_alias_plays(self, voice_server):
+        # The endpoint's legacy alias for output audio plays the same reply.
+        voice_server.legacy_alias = True
+        down, up = await _run_voice_test(
+            voice_server,
+            frames_to_send=[
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+        audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
+        assert [f.audio for f in audio_frames] == [TURN_AUDIO]
+        assert not any(isinstance(f, ErrorFrame) for f in up)
+
+    async def test_unmodeled_event_does_not_kill_the_session(self, voice_server):
+        # The capacity-admission event (``session.queued``) has no model on
+        # either supported Pipecat version; the adapter drops it and the
+        # turn after it still plays.
+        voice_server.inject_unknown = True
+        down, up = await _run_voice_test(
+            voice_server,
+            frames_to_send=[
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+        audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
+        assert [f.audio for f in audio_frames] == [TURN_AUDIO]
+        assert not any(isinstance(f, ErrorFrame) for f in up)
+
+    async def test_server_error_event_surfaces_an_error_frame(self, voice_server):
+        # A typed error event is fatal to the session and surfaces loudly —
+        # never silence.
+        voice_server.pending_error = {
+            "type": "error",
+            "event_id": "srv_error",
+            "error": {
+                "type": "invalid_request_error",
+                "param": "session.model",
+                "message": "a session.update must not name a model",
+            },
+        }
+        down, up = await _run_voice_test(
+            voice_server,
+            frames_to_send=[
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+        errors = [f for f in up if isinstance(f, ErrorFrame)]
+        assert errors, "the error event must surface as an ErrorFrame, never silence"
+        assert any("must not name a model" in (f.error or "") for f in errors)
+        # The error ended the turn: nothing after it plays.
+        assert not any(isinstance(f, TTSAudioRawFrame) for f in down)
+
+    async def test_refused_session_update_names_a_model(self, voice_server):
+        # The service's own session.update must not name a model — the fake
+        # refuses such an update with a typed error, so a run that surfaces
+        # no error proves the strip reached the wire.
+        await _run_voice_test(
+            voice_server,
+            frames_to_send=[
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+        (update,) = voice_server.session_updates
+        assert update["type"] == "session.update"
+        assert "model" not in update["session"]
+
+    async def test_bad_key_refused_at_upgrade_surfaces_an_error_frame(self, voice_server):
+        service = UrunRealtimeVoiceService(
+            api_key="urun_sk_wrong",
+            base_url=voice_server.url,
+        )
+        down, up = await run_test(
+            service,
+            frames_to_send=[SleepFrame(sleep=0.3)],
+            pipeline_params=PipelineParams(audio_in_sample_rate=24000),
+            start_timeout=5.0,
+        )
+        errors = [f for f in up if isinstance(f, ErrorFrame)]
+        assert errors, "the 401 refusal must surface as an ErrorFrame, never silence"
+        assert any("401" in (f.error or "") for f in errors)
+        assert voice_server.appended_audio == []
+
+    async def test_wrong_model_refused_at_upgrade_surfaces_an_error_frame(self, voice_server):
+        # The model rides the connect URL; a model other than the bound one
+        # is refused at the front door — the refusal a consumer must observe.
+        service = UrunRealtimeVoiceService(
+            api_key=voice_server.api_key,
+            base_url=voice_server.url,
+            model="other-voice-agent",
+        )
+        down, up = await run_test(
+            service,
+            frames_to_send=[SleepFrame(sleep=0.3)],
+            pipeline_params=PipelineParams(audio_in_sample_rate=24000),
+            start_timeout=5.0,
+        )
+        errors = [f for f in up if isinstance(f, ErrorFrame)]
+        assert errors, "the 404 refusal must surface as an ErrorFrame, never silence"
+        assert any("404" in (f.error or "") for f in errors)
+        assert voice_server.appended_audio == []
+
+    async def test_server_close_mid_session_surfaces_an_error_frame(self, voice_server):
+        # The server ends the session after the turn; the pipeline's next
+        # audio delivery meets the closed socket and surfaces loudly, and
+        # the pipeline still tears down cleanly at EndFrame.
+        voice_server.close_after_turn = True
+        down, up = await _run_voice_test(
+            voice_server,
+            frames_to_send=[
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.3),
+                InputAudioRawFrame(audio=SILENCE_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+        # The turn before the close played normally.
+        audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
+        assert [f.audio for f in audio_frames] == [TURN_AUDIO]
+        # The closed socket surfaced loudly, never silence.
+        errors = [f for f in up if isinstance(f, ErrorFrame)]
+        assert errors, "the closed session must surface as an ErrorFrame, never silence"
+
+
+class TestClosure:
+    """The session's lifecycle: a clean end closes the socket."""
+
+    async def test_end_frame_closes_the_session(self, voice_server):
+        # EndFrame tears the pipeline down and disconnects the session: the
+        # server sees the socket close, not a hung connection.
+        await _run_voice_test(
+            voice_server,
+            frames_to_send=[
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+        await _wait_until(lambda: voice_server.closed)
+        assert voice_server.closed

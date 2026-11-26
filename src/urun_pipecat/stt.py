@@ -27,7 +27,8 @@ from pipecat.transcriptions.language import Language
 from pipecat.utils.types import is_given
 
 URUN_REALTIME_URL = "wss://inference.urun.sh/v1/realtime"
-"""WebSocket URL of the hosted uRun realtime endpoint (transcription sessions)."""
+"""WebSocket URL of the hosted uRun realtime endpoint (transcription and
+voice-agent sessions)."""
 
 DEFAULT_URUN_STT_MODEL = "nemotron-3.5-asr:fp16"
 """Default STT model id (the shared nemotron ASR card)."""

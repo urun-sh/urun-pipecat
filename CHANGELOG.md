@@ -51,6 +51,30 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     boundaries. If the session never configures, input end gives it a
     short bounded window to flush held-back speech and then fails
     loudly, instead of silently dropping it at teardown.
+- `urun_pipecat.UrunRealtimeVoiceService`: a combined speech-to-speech voice
+  agent over uRun's realtime voice-agent session
+  (`wss://inference.urun.sh/v1/realtime?model=voice-agent`), a thin subclass
+  of Pipecat's `OpenAIRealtimeLLMService`. Defaults the realtime URL, the
+  uRun API key (same loud construction-time check), and model
+  `voice-agent`; appends the model id to the session URL at connect time,
+  because uRun binds the session to its model at WebSocket upgrade time,
+  and strips the model from the outgoing `session.update` (the bound
+  session refuses an update naming one).
+  - Continuous input: the session does its own turn detection, so the
+    service sends whatever audio arrives, silence included, at the
+    session's 24 kHz mono — resampling other capture rates and averaging
+    interleaved multichannel captures down to mono on the way.
+  - uRun's session extensions survive the parent's receive loop: unmodeled
+    events are dropped, the legacy `response.audio.delta` alias is
+    rewritten to the current event's name, and on the floor Pipecat
+    version a response event whose shape is too thin is completed with the
+    fields that version's models require instead of being dropped.
+- A microphone quickstart for the voice-agent session
+  (`examples/voice-agent-mic/` in the repository): the mic is picked with
+  the Sense demo picker, captured by PipeWire source name, and fed to a
+  three-processor pipeline (`transport.input()`, `UrunRealtimeVoiceService`,
+  `transport.output()`) for a bounded session. Running it takes the
+  `example` extra plus the audio libraries its README names.
 - `urun_pipecat.examples.foundational`: a single-file Daily voice pipeline
   (Silero VAD, uRun LLM, `UrunSTTService`, and `UrunTTSService`), with the
   chat/speech base URL, the realtime base URL, and every model selectable

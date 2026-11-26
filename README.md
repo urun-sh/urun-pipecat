@@ -69,14 +69,19 @@ Maintained by [uRun](https://urun.sh). See the
 The package needs **Python 3.11+** (tested on 3.11, 3.12, and 3.13) and
 installs a single runtime dependency: `pipecat-ai[openai]>=1.11,<2`.
 
+The first release is not on PyPI yet. Until it is published, install from
+a checkout:
+
 ```bash
-pip install urun-pipecat
+git clone https://github.com/urun-sh/urun-pipecat
+pip install "./urun-pipecat"
 ```
 
-or with [uv](https://docs.astral.sh/uv/):
+Once published, the same install works from the package name — with
+[uv](https://docs.astral.sh/uv/) as usual:
 
 ```bash
-uv add urun-pipecat
+pip install urun-pipecat        # or: uv add urun-pipecat
 ```
 
 Optional extras:
@@ -95,8 +100,10 @@ speaks a WAV into the pipeline exactly like a user and writes the bot's
 reply back as audio:
 
 ```bash
+git clone https://github.com/urun-sh/urun-pipecat
+cd urun-pipecat
 python -m venv .venv
-.venv/bin/pip install "urun-pipecat[example]"
+.venv/bin/pip install ".[example]"    # from PyPI once the first release is published
 
 export URUN_API_KEY="urun_sk_..."   # a uRun organization API key
 
@@ -110,9 +117,11 @@ ffmpeg -i question.wav -ar 24000 -ac 1 -c:a pcm_s16le question-24k.wav
 The run prints each recognized user turn, the model's answers (with its
 reasoning, when the model streams it), and writes the bot's speech to
 `urun-bot-reply.wav` (change it with `-o`). The input contract is strict
-because the realtime transcription session expects it, and the run ends on
-quiet rather than input exhaustion, so a slower deployment still finishes
-its answer.
+because the realtime transcription session expects it. The run ends when
+neither side has spoken for `--settle-secs` seconds (default 2) —
+counted from the last speech activity, not from pending work — so a
+deployment whose answer is slower than the settle window ends the run
+before the reply is spoken; raise `--settle-secs` for it.
 
 To talk to the bot live, in a Daily room, run the same pipeline as the
 [foundational example](#running-the-examples) instead.
@@ -297,7 +306,8 @@ colocatable trio pinned (Parakeet TDT 0.6B v3 → Qwen3.8-27B → Qwen3-TTS)
 and wraps it with `UrunColocated` — see the colocation section above.
 
 ```bash
-pip install "urun-pipecat[example]"
+git clone https://github.com/urun-sh/urun-pipecat
+pip install -e "urun-pipecat[example]"    # from PyPI once the first release is published
 export URUN_API_KEY="urun_sk_..."
 
 # A live room conversation (needs a Daily room):

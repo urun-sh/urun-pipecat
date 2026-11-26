@@ -1,7 +1,8 @@
 # urun-pipecat
 
-[uRun](https://urun.sh) LLM service for [Pipecat](https://pipecat.ai) — build
-voice agents and pipelines on uRun's OpenAI-compatible inference endpoint.
+[uRun](https://urun.sh) LLM, speech-to-text, speech-synthesis and voice-agent
+services for [Pipecat](https://pipecat.ai) — build voice agents and pipelines
+on uRun's OpenAI-compatible inference endpoint.
 
 `UrunLLMService` extends Pipecat's `OpenAILLMService` to work with
 `https://inference.urun.sh/v1`:
@@ -58,6 +59,27 @@ from urun_pipecat import UrunSTTService
 
 stt = UrunSTTService()  # uses URUN_API_KEY from the environment
 ```
+
+`UrunRealtimeVoiceService` extends Pipecat's `OpenAIRealtimeLLMService` for
+uRun's combined `voice-agent` realtime session
+(`wss://inference.urun.sh/v1/realtime?model=voice-agent`): one
+speech-to-speech session that takes the user's speech continuously and
+returns the agent's speech and transcript. The model rides the connect URL
+(uRun binds the session to it at upgrade time), so a `settings` delta that
+changes the model reconnects the session, and the service strips the model
+from the `session.update` it sends afterwards — the bound session refuses an
+update naming one. The endpoint does its own turn detection: the pipeline
+sends whatever audio arrives, silence included, at 24 kHz mono PCM.
+
+```python
+from urun_pipecat import UrunRealtimeVoiceService
+
+service = UrunRealtimeVoiceService(model="voice-agent")
+pipeline = Pipeline([transport.input(), service, transport.output()])
+```
+
+A headset conversation with it, no room needed, is the
+[local microphone example](examples/voice-agent-mic/README.md).
 
 Maintained by [uRun](https://urun.sh). See the
 [uRun docs](https://docs.urun.sh) for the inference API reference.

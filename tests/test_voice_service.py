@@ -16,6 +16,7 @@ pipeline.
 import asyncio
 import base64
 import json
+import struct
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -41,6 +42,7 @@ from urun_pipecat import (
 )
 from urun_pipecat.voice import (
     _RESPONSE_REQUIRES_FULL_SHAPE,
+    _downmix_to_mono,
     _fill_response_shape,
     _ServerEventAdapter,
 )
@@ -321,6 +323,18 @@ class TestConstruction:
         with pytest.raises(ValueError, match="model"):
             UrunRealtimeVoiceService(api_key=TEST_KEY, model="  ")
 
+    async def test_settings_delta_cures_a_blank_model_argument(self):
+        # The resolved model is what connects: the ``model`` argument
+        # overlaid with the settings delta, and the delta wins. A blank
+        # argument under a valid delta resolves to the delta's model —
+        # only a blank resolved model raises.
+        service = UrunRealtimeVoiceService(
+            api_key=TEST_KEY,
+            model="  ",
+            settings=UrunRealtimeVoiceService.Settings(model="delta-voice-agent"),
+        )
+        assert service._settings.model == "delta-voice-agent"
+
     async def test_blank_model_from_settings_raises_at_construction(self):
         with pytest.raises(ValueError, match="model"):
             UrunRealtimeVoiceService(
@@ -334,6 +348,30 @@ class TestConstruction:
             settings=UrunRealtimeVoiceService.Settings(model="delta-voice-agent"),
         )
         assert service._settings.model == "delta-voice-agent"
+
+
+class TestDownmix:
+    """The mono downmix in isolation: what a multichannel frame becomes."""
+
+    def test_mono_audio_is_returned_unchanged(self):
+        audio = bytes(range(256))
+        assert _downmix_to_mono(audio, 1) is audio
+
+    def test_stereo_frames_are_averaged(self):
+        # Each output sample is the average of the frame's channels, so a
+        # centered stereo capture keeps its level: (100 + 200) // 2 = 150.
+        stereo = struct.pack("<4h", 100, 200, -100, -200)
+        assert _downmix_to_mono(stereo, 2) == struct.pack("<2h", 150, -150)
+
+    def test_three_channels_are_averaged(self):
+        channels = struct.pack("<3h", 100, 200, 300)
+        assert _downmix_to_mono(channels, 3) == struct.pack("<1h", 200)
+
+    def test_an_incomplete_final_frame_is_dropped(self):
+        # Three mono samples of a stereo frame: the trailing half-frame has
+        # no pair to average, so it is dropped rather than shifted.
+        stereo = struct.pack("<3h", 100, 200, -100)
+        assert _downmix_to_mono(stereo, 2) == struct.pack("<1h", 150)
 
 
 class TestAdapter:
@@ -541,6 +579,29 @@ class TestWire:
         (sent,) = voice_server.appended_audio
         assert len(sent) == len(AUDIO_CHUNK)
         assert sent != chunk_48k
+
+    async def test_stereo_audio_is_downmixed(self, voice_server):
+        # The session takes mono PCM, but a transport can capture interleaved
+        # stereo. The service averages the channels before sending — the
+        # floor parent sends the frame verbatim, so without this one second
+        # of stereo would reach the session as two seconds of wrong audio.
+        left_samples = [1000] * 192
+        right_samples = [-1000] * 192
+        stereo = b"".join(
+            struct.pack("<2h", lv, rv) for lv, rv in zip(left_samples, right_samples)
+        )
+        await _run_voice_test(
+            voice_server,
+            frames_to_send=[
+                InputAudioRawFrame(audio=stereo, sample_rate=24000, num_channels=2),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+        (sent,) = voice_server.appended_audio
+        # The channels cancel to silence: a centered stereo capture keeps
+        # its level, and the session receives half the bytes, mono.
+        assert sent == b"\x00\x00" * 192
+        assert len(sent) == len(stereo) // 2
 
     async def test_legacy_audio_alias_plays(self, voice_server):
         # The endpoint's legacy alias for output audio plays the same reply.

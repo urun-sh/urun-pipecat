@@ -17,6 +17,7 @@ included.
 import dataclasses
 import json
 import os
+import struct
 from typing import Any
 
 from loguru import logger
@@ -43,6 +44,28 @@ _RESPONSE_REQUIRES_FULL_SHAPE = all(
     _realtime_events.Response.model_fields[name].is_required()
     for name in ("id", "object", "status", "status_details", "output")
 )
+
+
+def _downmix_to_mono(audio: bytes, num_channels: int) -> bytes:
+    """Average an interleaved multichannel frame down to mono.
+
+    The session takes mono PCM, but a transport can capture interleaved
+    stereo or more channels. Each sample is the average of the frame's
+    channels, so a centered stereo capture keeps its level. Any incomplete
+    final frame is dropped; mono audio is returned unchanged.
+    """
+    if num_channels == 1:
+        return audio
+    frame_size = 2 * num_channels
+    complete = len(audio) - len(audio) % frame_size
+    samples = struct.unpack(f"<{complete // 2}h", audio[:complete])
+    return struct.pack(
+        f"<{len(samples) // num_channels}h",
+        *(
+            sum(samples[i : i + num_channels]) // num_channels
+            for i in range(0, len(samples), num_channels)
+        ),
+    )
 
 
 def _fill_response_shape(raw: dict) -> bool:
@@ -224,8 +247,9 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
                 delta is applied on top of the defaults and wins.
 
         Raises:
-            ValueError: No API key is available, or the resolved model is
-                empty or whitespace-only.
+            ValueError: No API key is available, or the resolved model —
+                the ``model`` argument overlaid with the ``settings`` delta —
+                is empty or whitespace-only.
         """
         resolved_api_key = api_key or os.environ.get("URUN_API_KEY")
         if not resolved_api_key:
@@ -233,9 +257,6 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
                 "UrunRealtimeVoiceService requires a uRun API key: pass api_key=... or "
                 "set the URUN_API_KEY environment variable."
             )
-        if _is_blank_model(model):
-            raise ValueError("UrunRealtimeVoiceService needs a model id to connect")
-
         # 1. The uRun defaults; 2. the caller's settings delta wins over them.
         default_settings = self.Settings(model=model)
         if settings is not None:
@@ -260,27 +281,35 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
         self._voice_resampler = create_file_resampler()
 
     async def _send_user_audio(self, frame: InputAudioRawFrame):
-        """Send user audio at the session's 24 kHz, resampling other rates.
+        """Send user audio at the session's 24 kHz mono, converting what differs.
 
         The endpoint's session takes 24 kHz mono PCM. The floor parent sends
         the frame verbatim, so audio captured at any other rate would reach
-        the session mispitched; the current parent resamples itself. Doing it
-        here on both keeps the wire format at 24 kHz whatever the transport
-        captures at, and the current parent's own resampler then sees a rate
-        that already matches and passes the audio through.
+        the session mispitched and interleaved multichannel audio would be
+        heard as a faster mono stream; the current parent resamples itself.
+        Doing it here on both keeps the wire format at 24 kHz mono whatever
+        the transport captures at, and the current parent's own resampler
+        then sees a rate that already matches and passes the audio through.
         """
+        audio = _downmix_to_mono(frame.audio, frame.num_channels)
         if frame.sample_rate == URUN_VOICE_SAMPLE_RATE:
-            await super()._send_user_audio(frame)
+            if audio is frame.audio:
+                await super()._send_user_audio(frame)
+                return
+            await super()._send_user_audio(
+                dataclasses.replace(frame, audio=audio, num_channels=1)
+            )
             return
         audio = await self._voice_resampler.resample(
-            frame.audio, frame.sample_rate, URUN_VOICE_SAMPLE_RATE
+            audio, frame.sample_rate, URUN_VOICE_SAMPLE_RATE
         )
         if not audio:
             return
-        resampled = dataclasses.replace(
-            frame, audio=audio, sample_rate=URUN_VOICE_SAMPLE_RATE
+        await super()._send_user_audio(
+            dataclasses.replace(
+                frame, audio=audio, sample_rate=URUN_VOICE_SAMPLE_RATE, num_channels=1
+            )
         )
-        await super()._send_user_audio(resampled)
 
     async def _connect(self):
         """Connect, and wrap the socket so uRun's session extensions survive.

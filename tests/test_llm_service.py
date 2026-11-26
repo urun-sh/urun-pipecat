@@ -54,7 +54,7 @@ from urun_pipecat import UrunLLMService
 REQUEST_BODIES: list[dict] = []
 """Bodies received by the fake server, for request-shape assertions."""
 
-MODEL = "qwen3.8-27b"
+MODEL = "qwen3.8-27b:nvfp4"
 
 INTERESTING_FRAMES = (
     LLMFullResponseStartFrame,

@@ -67,11 +67,12 @@ uRun's combined `voice-agent` realtime session
 (`wss://inference.urun.sh/v1/realtime?model=voice-agent`): one
 speech-to-speech session that takes the user's speech continuously and
 returns the agent's speech and transcript. The model rides the connect URL
-(uRun binds the session to it at upgrade time), so a `settings` delta that
-changes the model reconnects the session, and the service strips the model
-from the `session.update` it sends afterwards — the bound session refuses an
-update naming one. The endpoint does its own turn detection: the pipeline
-sends whatever audio arrives, silence included, at 24 kHz mono PCM.
+(uRun binds the session to it at upgrade time), so the session keeps the
+model it was dialed with — a runtime settings delta that changes the model
+is not applied, and the parent logs it as unsupported. The service strips
+the model from the `session.update` it sends afterwards — the bound session
+refuses an update naming one. The endpoint does its own turn detection: the
+pipeline sends whatever audio arrives, silence included, at 24 kHz mono PCM.
 
 ```python
 from urun_pipecat import UrunRealtimeVoiceService

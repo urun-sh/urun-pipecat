@@ -163,8 +163,9 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
       ``Pipeline([transport.input(), UrunRealtimeVoiceService(), transport.output()])``
       dials the hosted endpoint with nothing else configured. The model
       rides the connect URL — uRun binds the session to it at upgrade
-      time — so a ``settings`` delta that changes the model reconnects
-      the session, like the endpoint's own contract. The model is
+      time — so the session keeps the model it was dialed with: a
+      runtime ``settings`` delta that changes the model is not applied,
+      and the parent logs it as unsupported. The model is
       stripped from the ``session.update`` the parent sends afterwards:
       the session is already bound to the model at upgrade time, and an
       update naming one is refused by the endpoint's realtime sessions.

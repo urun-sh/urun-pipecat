@@ -477,10 +477,62 @@ class TestAdapter:
                 "status": "completed",
                 "status_details": None,
                 "output": [],
-                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                "usage": {
+                    "input_tokens": 1,
+                    "output_tokens": 1,
+                    "total_tokens": 2,
+                    "input_token_details": {},
+                    "output_token_details": {},
+                },
             },
         }
         assert _fill_response_shape(raw) is False
+
+    def test_floor_shape_fill_completes_a_partial_usage(self):
+        # A present-but-partial usage block is as fatal to the floor as a
+        # missing one: the floor's ``Usage`` model requires every key, so a
+        # ``response.done`` carrying half of one fails to parse and the
+        # turn-end signal is lost. The fill must keep the server's counts
+        # and add only the missing keys.
+        raw = {
+            "type": "response.done",
+            "event_id": "e",
+            "response": {
+                "id": "resp",
+                "object": "realtime.response",
+                "status": "completed",
+                "status_details": None,
+                "output": [],
+                "usage": {"total_tokens": 3},
+            },
+        }
+        assert _fill_response_shape(raw) is True
+        filled = raw["response"]["usage"]
+        assert filled["total_tokens"] == 3
+        assert filled["input_tokens"] == 0
+        assert filled["output_tokens"] == 0
+        assert filled["input_token_details"] == {}
+        assert filled["output_token_details"] == {}
+        from pipecat.services.openai.realtime import events
+
+        events.parse_server_event(json.dumps(raw))
+
+    def test_floor_shape_fill_completes_a_failed_response(self):
+        # The floor's handler reads ``status_details["error"]["message"]``
+        # unguarded when a response failed, so a failed response without the
+        # block would crash the receive loop and leave the session dead. The
+        # fill must give the handler a message to surface.
+        raw = {
+            "type": "response.done",
+            "event_id": "e",
+            "response": {"id": "resp", "status": "failed"},
+        }
+        assert _fill_response_shape(raw) is True
+        filled = raw["response"]
+        assert filled["status_details"]["error"]["message"]
+        from pipecat.services.openai.realtime import events
+
+        events.parse_server_event(json.dumps(raw))
 
 
 async def _run_voice_test(server, *, frames_to_send, **kwargs):

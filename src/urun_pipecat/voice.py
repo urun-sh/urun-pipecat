@@ -74,8 +74,8 @@ def _fill_response_shape(raw: dict) -> bool:
     Returns whether anything was filled. Only the fields the floor's
     ``Response`` model requires (and the usage block the floor's handler
     reads unguarded) are filled; the floor's ``usage`` model requires the
-    two token-details blocks too, so they are filled with empty ones. The
-    current version never calls this.
+    two token-details blocks too, so missing keys inside a present usage
+    block are filled with empty ones. The current version never calls this.
     """
     response = raw.get("response")
     if not isinstance(response, dict):
@@ -109,6 +109,30 @@ def _fill_response_shape(raw: dict) -> bool:
         if value is None and (default is not None or field not in response):
             response[field] = default
             filled = True
+    # A present-but-partial usage block is as fatal to the floor as a
+    # missing one: the floor's ``Usage`` model requires every key, so a
+    # ``response.done`` carrying half of one fails to parse and the turn-end
+    # signal is lost. Fill only the missing keys, keeping the server's
+    # counts.
+    usage = response.get("usage")
+    if isinstance(usage, dict):
+        for key, default in (
+            ("input_tokens", 0),
+            ("output_tokens", 0),
+            ("total_tokens", 0),
+            ("input_token_details", {}),
+            ("output_token_details", {}),
+        ):
+            if key not in usage:
+                usage[key] = default
+                filled = True
+    # The floor's handler reads ``status_details["error"]["message"]``
+    # unguarded when a response failed, so a failed response without the
+    # block would crash the receive loop and leave the session dead. A
+    # message the parent can surface beats a dead session.
+    if response.get("status") == "failed" and response.get("status_details") is None:
+        response["status_details"] = {"error": {"message": "response failed"}}
+        filled = True
     return filled
 
 

@@ -1,5 +1,4 @@
-"""Microphone code adapted from the Apache-2.0 Sense SDK cheese demo.
-The classifier and display are omitted; see LICENSE-sense-sdk."""
+"""Microphone selection and capture adapted from the Sense SDK cheese demo."""
 
 import asyncio
 import json

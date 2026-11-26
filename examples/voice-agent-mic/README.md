@@ -4,4 +4,4 @@ From this directory run `uv run --python 3.12 pipecat_mic.py --check-mic` on the
 
 For a conversation, export `URUN_API_KEY`, wear headphones, and omit `--check-mic`. Speak after “Ready”. This connects to the production `voice-agent` realtime endpoint once for up to 60 seconds; unlike the Daily room examples it needs no room. Pass `--device NODE_NAME` on Linux to select a persistent PipeWire source without the menu. Noninteractive runs default to `auto`.
 
-Microphone selection and capture are adapted from the [Sense SDK cheese demo](https://github.com/urun-sh/sense-sdk/blob/2e20a5f/examples/python/cheese_demo.py); its Apache license is included here. Pipecat handles speaker playback.
+Microphone selection and capture are adapted from the [Sense SDK cheese demo](https://github.com/urun-sh/sense-sdk/blob/2e20a5f/examples/python/cheese_demo.py). Pipecat handles speaker playback.

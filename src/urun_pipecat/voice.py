@@ -14,11 +14,14 @@ own turn detection — the pipeline sends whatever audio arrives, silence
 included.
 """
 
+import dataclasses
 import json
 import os
 from typing import Any
 
 from loguru import logger
+from pipecat.audio.utils import create_file_resampler
+from pipecat.frames.frames import InputAudioRawFrame
 from pipecat.services.openai.realtime import events as _realtime_events
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 
@@ -26,6 +29,9 @@ from .stt import URUN_REALTIME_URL, _is_blank_model
 
 DEFAULT_URUN_VOICE_MODEL = "voice-agent"
 """Model id of uRun's combined realtime voice-agent endpoint."""
+
+URUN_VOICE_SAMPLE_RATE = 24000
+"""The voice-agent session's PCM rate: 24 kHz mono."""
 
 # The floor version's ``Response`` model requires every field the current
 # version treats as optional: on the floor, a ``response.done``/``response.created``
@@ -72,7 +78,12 @@ def _fill_response_shape(raw: dict) -> bool:
             },
         ),
     ):
-        if field not in response:
+        # A present-but-null field is as fatal to the floor as a missing one
+        # (a null ``usage`` parses and then crashes the parent's unguarded
+        # usage read) — except ``status_details``, whose null is the floor's
+        # valid value; there only a missing field needs filling.
+        value = response.get(field)
+        if value is None and (default is not None or field not in response):
             response[field] = default
             filled = True
     return filled
@@ -181,8 +192,11 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
       to the current event's name. See :class:`_ServerEventAdapter`.
     - Continuous audio: the parent sends every ``InputAudioRawFrame`` as
       an ``input_audio_buffer.append`` at 24 kHz mono, silence included.
-      The endpoint does its own turn detection — no local VAD drives the
-      session, and the pipeline sends whatever the mic captures.
+      Audio captured at another rate is resampled to the session's 24 kHz
+      first, so the wire format stays 24 kHz whatever the transport
+      captures at. The endpoint does its own turn detection — no local
+      VAD drives the session, and the pipeline sends whatever the mic
+      captures.
     """
 
     Settings = OpenAIRealtimeLLMService.Settings
@@ -238,6 +252,35 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
             settings=default_settings,
             **kwargs,
         )
+        # The session's input is 24 kHz mono; transports capture at other
+        # rates, so user audio is resampled to the session's rate before it
+        # reaches the parent. A per-chunk resampler, not a streaming one: the
+        # floor's streaming resampler holds output back and emits it in
+        # bursts, which would arrive at the session bursty instead of paced.
+        self._voice_resampler = create_file_resampler()
+
+    async def _send_user_audio(self, frame: InputAudioRawFrame):
+        """Send user audio at the session's 24 kHz, resampling other rates.
+
+        The endpoint's session takes 24 kHz mono PCM. The floor parent sends
+        the frame verbatim, so audio captured at any other rate would reach
+        the session mispitched; the current parent resamples itself. Doing it
+        here on both keeps the wire format at 24 kHz whatever the transport
+        captures at, and the current parent's own resampler then sees a rate
+        that already matches and passes the audio through.
+        """
+        if frame.sample_rate == URUN_VOICE_SAMPLE_RATE:
+            await super()._send_user_audio(frame)
+            return
+        audio = await self._voice_resampler.resample(
+            frame.audio, frame.sample_rate, URUN_VOICE_SAMPLE_RATE
+        )
+        if not audio:
+            return
+        resampled = dataclasses.replace(
+            frame, audio=audio, sample_rate=URUN_VOICE_SAMPLE_RATE
+        )
+        await super()._send_user_audio(resampled)
 
     async def _connect(self):
         """Connect, and wrap the socket so uRun's session extensions survive.

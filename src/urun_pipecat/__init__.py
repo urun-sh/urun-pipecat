@@ -45,6 +45,7 @@ from urun_pipecat.tts import (
 )
 from urun_pipecat.voice import (
     DEFAULT_URUN_VOICE_MODEL,
+    URUN_VOICE_SAMPLE_RATE,
     UrunRealtimeVoiceService,
 )
 
@@ -62,6 +63,7 @@ __all__ = [
     "URUN_TTS_SAMPLE_RATE",
     "URUN_VOICE_PROFILE_HEADER",
     "URUN_VOICE_PROFILE_VALUE",
+    "URUN_VOICE_SAMPLE_RATE",
     "UrunColocated",
     "UrunColocatedSession",
     "UrunColocationError",

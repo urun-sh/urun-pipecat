@@ -404,6 +404,31 @@ class TestAdapter:
 
         events.parse_server_event(json.dumps(raw))
 
+    def test_floor_shape_fill_completes_a_null_usage(self):
+        # A present-but-null field is as fatal to the floor as a missing one:
+        # a ``usage: null`` parses, then the floor's unguarded usage read
+        # crashes on it. The fill must replace it too.
+        raw = {
+            "type": "response.done",
+            "event_id": "e",
+            "response": {
+                "id": "resp",
+                "object": "realtime.response",
+                "status": "completed",
+                "status_details": None,
+                "output": [],
+                "usage": None,
+            },
+        }
+        assert _fill_response_shape(raw) is True
+        filled = raw["response"]
+        assert filled["usage"]["input_tokens"] == 0
+        assert filled["usage"]["input_token_details"] == {}
+        assert filled["usage"]["output_token_details"] == {}
+        from pipecat.services.openai.realtime import events
+
+        events.parse_server_event(json.dumps(raw))
+
     def test_fill_leaves_a_complete_response_alone(self):
         raw = {
             "type": "response.done",
@@ -427,7 +452,7 @@ async def _run_voice_test(server, *, frames_to_send, **kwargs):
         service,
         frames_to_send=frames_to_send,
         # The pipeline runs at the session's PCM rate, so the audio
-        # reaches the server verbatim, with no resampler on either
+        # reaches the server verbatim, no resampler engaged on either
         # supported Pipecat version.
         pipeline_params=PipelineParams(audio_in_sample_rate=24000),
         start_timeout=5.0,
@@ -497,6 +522,25 @@ class TestWire:
             ],
         )
         assert voice_server.appended_audio == [SILENCE_CHUNK]
+
+    async def test_audio_from_another_rate_is_resampled(self, voice_server):
+        # The session takes 24 kHz mono, but a transport can capture at any
+        # rate. The service resamples to the session's rate before sending —
+        # the floor parent sends the frame verbatim, so without this the
+        # audio would reach the session mispitched. The chunk is 1024
+        # samples at 48 kHz, so it arrives as 512 samples at 24 kHz: the
+        # same duration, at the session's rate.
+        chunk_48k = bytes(2048)
+        await _run_voice_test(
+            voice_server,
+            frames_to_send=[
+                InputAudioRawFrame(audio=chunk_48k, sample_rate=48000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+        (sent,) = voice_server.appended_audio
+        assert len(sent) == len(AUDIO_CHUNK)
+        assert sent != chunk_48k
 
     async def test_legacy_audio_alias_plays(self, voice_server):
         # The endpoint's legacy alias for output audio plays the same reply.

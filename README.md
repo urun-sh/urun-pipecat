@@ -72,7 +72,9 @@ model it was dialed with — a runtime settings delta that changes the model
 is not applied, and the parent logs it as unsupported. The service strips
 the model from the `session.update` it sends afterwards — the bound session
 refuses an update naming one. The endpoint does its own turn detection: the
-pipeline sends whatever audio arrives, silence included, at 24 kHz mono PCM.
+pipeline sends whatever audio arrives, silence included, resampled to the
+session's 24 kHz mono PCM (`URUN_VOICE_SAMPLE_RATE`) when the transport
+captures at another rate.
 
 ```python
 from urun_pipecat import UrunRealtimeVoiceService

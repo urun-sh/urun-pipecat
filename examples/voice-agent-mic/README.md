@@ -26,7 +26,7 @@ root:
 
 ```sh
 uv venv --clear .venv
-uv pip install --python .venv/bin/python -e ".[example]" pyaudio
+uv pip install --python .venv/bin/python -e ".[example]" pyaudio sounddevice
 .venv/bin/python examples/voice-agent-mic/pipecat_mic.py --check-mic
 ```
 

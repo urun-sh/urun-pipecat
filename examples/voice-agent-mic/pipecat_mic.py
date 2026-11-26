@@ -60,7 +60,11 @@ class MicInputTransport(BaseInputTransport):
         except MicrophoneError as exc:
             await self.push_error(error_msg=f"Microphone capture failed: {exc}")
             # The session has nothing to hear; end it rather than idle out.
-            await self.push_frame(EndFrame())
+            # Queued at the worker, not pushed downstream: the pipeline is
+            # still waiting for its start to settle, so a downstream EndFrame
+            # would stop the transport without ending the pipeline — and the
+            # mic would stay open.
+            await self.pipeline_worker.queue_frame(EndFrame())
 
     async def stop(self, frame: EndFrame):
         await super().stop(frame)

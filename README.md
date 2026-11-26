@@ -211,6 +211,9 @@ python -m urun_pipecat.examples.colocated
 
 ## Running the examples
 
+For a headset conversation with the combined `voice-agent` endpoint, see
+the [local microphone example](examples/voice-agent-mic/README.md). No room is needed.
+
 The foundational and recorded examples build the same voice pipeline:
 Silero VAD and the three uRun services — the LLM (`UrunLLMService`),
 streaming STT (`UrunSTTService` over uRun's realtime transcription

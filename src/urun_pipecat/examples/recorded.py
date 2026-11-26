@@ -31,9 +31,11 @@ Daily ones): ``URUN_API_KEY`` (required), ``URUN_BASE_URL``,
 
 The run ends on quiet, not on input exhaustion: after the recording has
 been spoken in, the pipeline stays up until neither side has spoken for
-``--settle-secs`` seconds (default 2), so slow deployments can still
-finish their answer — and a hard failsafe ends the run if nothing ever
-settles. A pipeline error (a refused key, say) ends the run at once and
+``--settle-secs`` seconds (default 2) — counted from the last speech
+activity, not from pending work, so a deployment whose answer is slower
+than the settle window ends the run before the reply is spoken; raise
+``--settle-secs`` for it — and a hard failsafe ends the run if nothing
+ever settles. A pipeline error (a refused key, say) ends the run at once and
 raises.
 
 Run with::

@@ -1,8 +1,10 @@
 # urun-pipecat
 
-[uRun](https://urun.sh) LLM, speech-to-text, speech-synthesis and voice-agent
-services for [Pipecat](https://pipecat.ai) — build voice agents and pipelines
-on uRun's OpenAI-compatible inference endpoint.
+[uRun](https://urun.sh) services for [Pipecat](https://pipecat.ai) — build
+voice agents and pipelines on uRun's OpenAI-compatible inference endpoint:
+an LLM service, streaming speech-to-text, speech synthesis, a combined
+speech-to-speech service, and a wrapper that colocates a whole voice
+pipeline onto one speech-to-speech session.
 
 `UrunLLMService` extends Pipecat's `OpenAILLMService` to work with
 `https://inference.urun.sh/v1`:
@@ -86,15 +88,65 @@ Maintained by [uRun](https://urun.sh). See the
 
 ## Installation
 
+The package needs **Python 3.11+** (tested on 3.11, 3.12, and 3.13) and
+installs a single runtime dependency: `pipecat-ai[openai]>=1.11,<2`.
+
+The first release is not on PyPI yet. Until it is published, install from
+a checkout:
+
 ```bash
-pip install urun-pipecat
+git clone https://github.com/urun-sh/urun-pipecat
+pip install "./urun-pipecat"
 ```
 
-or with [uv](https://docs.astral.sh/uv/):
+Once published, the same install works from the package name — with
+[uv](https://docs.astral.sh/uv/) as usual:
 
 ```bash
-uv add urun-pipecat
+pip install urun-pipecat        # or: uv add urun-pipecat
 ```
+
+Optional extras:
+
+| Extra | Adds | For |
+| --- | --- | --- |
+| *(none)* | the package alone | using the services in your own pipeline |
+| `[example]` | the `daily` and `silero` Pipecat extras the shipped examples need | running `urun_pipecat.examples.*` |
+| `[dev]` | pytest and the test doubles | working on the package itself |
+
+## Quickstart
+
+Run a complete voice conversation — speech in, transcript, answer, spoken
+reply back — with no room, microphone, or speaker. The recorded example
+speaks a WAV into the pipeline exactly like a user and writes the bot's
+reply back as audio:
+
+```bash
+git clone https://github.com/urun-sh/urun-pipecat
+cd urun-pipecat
+python -m venv .venv
+.venv/bin/pip install ".[example]"    # from PyPI once the first release is published
+
+export URUN_API_KEY="urun_sk_..."   # a uRun organization API key
+
+# Any spoken-audio question, converted to the strict input contract —
+# mono 16-bit 24 kHz PCM WAV:
+ffmpeg -i question.wav -ar 24000 -ac 1 -c:a pcm_s16le question-24k.wav
+
+.venv/bin/python -m urun_pipecat.examples.recorded question-24k.wav
+```
+
+The run prints each recognized user turn, the model's answers (with its
+reasoning, when the model streams it), and writes the bot's speech to
+`urun-bot-reply.wav` (change it with `-o`). The input contract is strict
+because the realtime transcription session expects it. The run ends when
+neither side has spoken for `--settle-secs` seconds (default 2) —
+counted from the last speech activity, not from pending work — so a
+deployment whose answer is slower than the settle window ends the run
+before the reply is spoken; raise `--settle-secs` for it.
+
+To talk to the bot live, in a Daily room, run the same pipeline as the
+[foundational example](#running-the-examples) instead.
 
 ## Usage
 
@@ -144,6 +196,39 @@ pipelines:
 - [`urun_pipecat/examples/colocated.py`](src/urun_pipecat/examples/colocated.py)
   — the same pipeline, colocated onto one speech-to-speech session (next
   section).
+
+## Three ways to run a voice pipeline
+
+The same trio of models — ears, brain, voice — can run on uRun three ways,
+and it is worth keeping them apart:
+
+- **A Pipecat-managed cascade** is what the three services build: three
+  independent network lanes — a realtime transcription session, a
+  chat-completions stream, a speech-synthesis call — with Pipecat owning
+  the turns. The pipeline's local VAD declares utterance boundaries, the
+  context aggregators assemble the conversation, tools work, and each
+  lane can use any model from `GET /v1/models`. Every turn pays three
+  network round trips.
+- **A speech-to-speech session** (uRun's `s2s` pool) is a different
+  surface, with or without Pipecat: one duplex WebSocket — audio goes up,
+  transcripts and speech come back down — with turn detection
+  server-side. The three models are fixed when the session starts and
+  share one serving stack. No pipeline code is involved; any client that
+  speaks the session protocol can use it.
+- **One-GPU colocation** is that same session applied to a Pipecat
+  pipeline: `UrunColocated` keeps the Pipecat graph — transport, context,
+  bookkeeping — and moves the trio onto one speech-to-speech session, so
+  the three models share one GPU stack behind a single socket instead of
+  three lanes.
+
+| | Standalone cascade | Speech-to-speech session | `UrunColocated` |
+| --- | --- | --- | --- |
+| Who runs the turn | Pipecat (local VAD, aggregators) | the session, server-side | the session; turns mirrored into the context for bookkeeping |
+| Network | three lanes | one duplex WebSocket | one duplex WebSocket |
+| Models | any per lane (`GET /v1/models`) | the session's trio, fixed at dial time | the colocatable trio (table below) |
+| Pipecat context, tools, transport | full | none — no Pipecat involved | context and transport carry over; tools and pre-seeded context have no wire path yet (v1) |
+
+The rest of this section covers the colocation wrapper.
 
 ## Colocated voice pipelines
 
@@ -233,9 +318,6 @@ python -m urun_pipecat.examples.colocated
 
 ## Running the examples
 
-For a headset conversation with the combined `voice-agent` endpoint, see
-the [local microphone example](examples/voice-agent-mic/README.md). No room is needed.
-
 The foundational and recorded examples build the same voice pipeline:
 Silero VAD and the three uRun services — the LLM (`UrunLLMService`),
 streaming STT (`UrunSTTService` over uRun's realtime transcription
@@ -246,7 +328,8 @@ colocatable trio pinned (Parakeet TDT 0.6B v3 → Qwen3.8-27B → Qwen3-TTS)
 and wraps it with `UrunColocated` — see the colocation section above.
 
 ```bash
-pip install "urun-pipecat[example]"
+git clone https://github.com/urun-sh/urun-pipecat
+pip install -e "urun-pipecat[example]"    # from PyPI once the first release is published
 export URUN_API_KEY="urun_sk_..."
 
 # A live room conversation (needs a Daily room):
@@ -270,9 +353,10 @@ contract, including how reasoning streams on `reasoning_content`.
 
 ## Version compatibility
 
-Tested with [pipecat-ai](https://pypi.org/project/pipecat-ai/) **1.11.0**
-(the minimum) and **1.17.0** (current at the time of testing), via
-`pipecat-ai[openai]`; the example also needs the `daily` and `silero`
+The package requires **Python 3.11+** (CI tests 3.11, 3.12, and 3.13) and
+is tested with [pipecat-ai](https://pypi.org/project/pipecat-ai/)
+**1.11.0** (the minimum) and **1.17.0** (current at the time of testing),
+via `pipecat-ai[openai]`; the example also needs the `daily` and `silero`
 extras. The dependency is pinned `>=1.11.0,<2.0`.
 
 The test suite runs offline, against local fakes of uRun's lanes, and is
@@ -287,6 +371,51 @@ python -m venv .venv-current
 .venv-current/bin/pip install "pipecat-ai[openai]==1.17.0" -e ".[dev,example]"
 .venv-current/bin/python -m pytest tests -q
 ```
+
+## Troubleshooting
+
+**Missing API key.** Every service requires a uRun API key at
+construction — the `api_key` argument or `URUN_API_KEY` — and fails there,
+loudly, not on the first request.
+
+**A model id is not accepted.** `GET /v1/models` with your API key is the
+authoritative model list; the services' default models are conveniences
+only. Pass your own through each service's `Settings`.
+
+**TTS answers `400` naming voices.** uRun validates voice strings
+server-side against the model's published list and the error names the
+accepted set — pass one of those.
+
+**No final transcripts.** uRun's realtime transcription session has no
+server-side VAD: finals are commit-driven and arrive at utterance
+boundaries — each local-VAD stop, and input end — and interim text is not
+durable across boundaries. Keep turn detection off (the service default)
+and wire a VAD analyzer into the user context aggregator, as the shipped
+examples do.
+
+**The first request is slow.** The first request against a model can take
+longer than warm ones while its serving stack becomes ready; subsequent
+requests are faster. If a client aborts early, retry the request.
+
+**Colocation refuses the pipeline (`UrunColocationError`).** The wrapper
+never falls back on its own. Check that each lane's model is in the
+colocatable table above, all three services point at one uRun deployment,
+the pipeline matches the recognized voice shape (standard aggregator
+order, no custom processors between them), and the wrap happens before the
+`PipelineWorker` is constructed.
+
+**The recorded example rejects a WAV.** The input must be mono 16-bit
+24 kHz PCM WAV — convert with the `ffmpeg` command in the quickstart.
+
+**Pipecat import errors.** The package needs
+`pipecat-ai[openai]>=1.11.0,<2.0`; older Pipecat 0.x/1.x versions are not
+supported.
+
+## Release notes
+
+Release notes live in [CHANGELOG.md](CHANGELOG.md); the package is
+published to PyPI as
+[`urun-pipecat`](https://pypi.org/project/urun-pipecat/).
 
 ## License
 

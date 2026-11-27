@@ -441,6 +441,60 @@ class TestLateTranscript:
         assert "agent: See you soon" in out
 
 
+class TestCaptionEscapes:
+    """Caption and error text cannot carry terminal escapes to the screen."""
+
+    def test_a_non_styling_escape_never_reaches_the_terminal(self, terminal_ui):
+        # A clear-screen sequence inside a caption: stripped before the
+        # UI adds its own styling, so it can neither clear the screen nor
+        # make the renderer's escape arithmetic raise.
+        stream = io.StringIO()
+        term = terminal_ui.VoiceTerminal(stream=stream, is_tty=True)
+        term.on_user_caption("first\x1b[2Jsecond", final=True)
+        screen = _Screen()
+        screen.write(stream.getvalue())
+        rows = screen.non_blank_rows()
+        assert any("firstsecond" in row for row in rows), rows
+        assert not any("\x1b[2J" in row for row in rows), rows
+
+    def test_an_injected_style_cannot_restyle_the_line(self, terminal_ui):
+        stream = io.StringIO()
+        term = terminal_ui.VoiceTerminal(stream=stream, is_tty=True)
+        term.on_agent_reply()
+        term.on_agent_text("\x1b[31mHello\x1b[0m there")
+        term.on_agent_turn_ended()
+        out = stream.getvalue()
+        assert "Hello there" in out
+        assert "\x1b[31m" not in out
+
+    def test_an_unterminated_escape_cannot_swallow_text(self, terminal_ui):
+        stream = io.StringIO()
+        term = terminal_ui.VoiceTerminal(stream=stream, is_tty=False)
+        term.on_user_caption("bad\x1b", final=True)
+        term.error("boom\x1b[")
+        out = stream.getvalue()
+        assert "you: bad" in out
+        assert "error: boom[" in out
+
+    def test_gap_text_survives_even_an_out_of_order_boundary(self, terminal_ui):
+        # The frame pipeline orders a turn's end before the next reply
+        # starts, so this ordering cannot occur; but even if a turn's
+        # boundary were lost, gap text commits exactly once rather than
+        # vanishing between turns.
+        stream = io.StringIO()
+        term = terminal_ui.VoiceTerminal(stream=stream, is_tty=False)
+        term.on_agent_reply()
+        term.on_agent_playout_ended()  # commits "audio only"
+        term.on_agent_text("Hello")  # the finished turn's late transcript
+        term.on_agent_reply()  # the next reply, before the previous final
+        term.on_agent_text("Five.")
+        term.on_agent_transcript_final()
+        out = stream.getvalue()
+        assert out.count("Hello") == 1
+        assert "audio only" in out
+        assert "Five." in out
+
+
 class TestSessionEndIsTerminal:
     """Once the session ends, drained playout cannot revive the status."""
 

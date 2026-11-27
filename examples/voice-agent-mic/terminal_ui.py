@@ -11,6 +11,7 @@ Nothing here opens audio or a network connection: the module renders state
 that the pipeline wiring feeds it.
 """
 
+import re
 import shutil
 import sys
 import unicodedata
@@ -123,7 +124,7 @@ class VoiceTerminal:
         """Backend status from the voice service: queued / ready / failed."""
         if event == "queued":
             self._status_key = "queued"
-            self._status_detail = detail
+            self._status_detail = None if detail is None else _sanitize(detail)
         elif event == "ready":
             self._backend_ready = True
             if self._status_key == "queued":
@@ -188,6 +189,7 @@ class VoiceTerminal:
         to.
         """
         turn_over = self._transcript_final_seen and self._playout_ended
+        text = _sanitize(text)
         if self._transcript_committed and self._collect_straggler and not turn_over:
             self._straggler.append(text)
             self._live_caption = ("agent", "".join(self._straggler), False)
@@ -274,6 +276,7 @@ class VoiceTerminal:
 
     def on_user_caption(self, text: str, final: bool):
         """The transcription session's interim or final user caption."""
+        text = _sanitize(text)
         if final:
             stripped = text.strip()
             if stripped:
@@ -289,19 +292,19 @@ class VoiceTerminal:
         The caption lane reports its own failures pre-labeled
         ("captions: …"), so the note shows them verbatim.
         """
-        self.note(message)
+        self.note(_sanitize(message))
         self.refresh()
 
     def error(self, message: str):
         """Anything the pipeline reports, verbatim."""
-        self.note(f"error: {message}")
+        self.note(f"error: {_sanitize(message)}")
         self.refresh()
 
     def on_session_ended(self, reason: str):
         """The bounded session's end."""
         self._status_key = "ended"
         self._live_caption = None
-        self.note(f"session: {reason}")
+        self.note(f"session: {_sanitize(reason)}")
         self.refresh()
 
     # -- rendering -----------------------------------------------------------
@@ -443,6 +446,22 @@ class VoiceTerminal:
                 self._stream.write(_plain(self._footer_line()) + "\n")
                 self._footer_shown = True
         self._stream.flush()
+
+
+_ESCAPE = re.compile(r"\x1b(?:\[[0-9:;<=>?]*[ -/]*[@-~]|[@-Z\\-_]|)")
+
+
+def _sanitize(text: str) -> str:
+    """Text from outside with terminal escapes removed, before the UI adds
+    its own styling.
+
+    Captions and error text come off the network, so an ESC in them must
+    never reach the terminal: a styling sequence would be honored, a
+    non-styling one (say ``ESC [ 2 J``) would clear the screen, and an
+    unterminated ESC would swallow whatever follows it. The pattern covers
+    CSI sequences, the two-byte ESC escapes, and a lone trailing ESC.
+    """
+    return _ESCAPE.sub("", text)
 
 
 def _plain(text: str) -> str:

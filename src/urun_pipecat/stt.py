@@ -474,8 +474,16 @@ class UrunSTTService(OpenAIRealtimeSTTService):
             self._pending_audio.append(audio)
             self._pending_audio_bytes += len(audio)
             return
+        # A failed send is reported through ``push_error`` and returns
+        # without raising on both supported Pipecat versions, so the
+        # latch — the same signal the drain checks after each step —
+        # tells a completed send from a failed one. Only a completed
+        # send stops being pending for a feeder: audio the endpoint
+        # never took stays queued in it.
+        self._drain_step_failed = False
         await super()._send_audio(audio)
-        self._ack_audio_sent(audio)
+        if not self._drain_step_failed:
+            self._ack_audio_sent(audio)
 
     async def _commit_audio_buffer(self):
         """Commit the buffer, deferring while audio is still held back.

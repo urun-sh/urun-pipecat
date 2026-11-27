@@ -713,6 +713,50 @@ class TestPreReadyAudioGate:
         sent_types = {json.loads(message)["type"] for message in alive.sent}
         assert sent_types == {"input_audio_buffer.append", "input_audio_buffer.commit"}
 
+    async def test_a_failed_direct_send_is_not_counted_as_sent(self, monkeypatch):
+        # A failed websocket send is reported through ``push_error`` and
+        # returns without raising on both supported Pipecat versions. A
+        # direct send — the input task's own path, once the session is
+        # configured — must not count that audio as sent: the endpoint
+        # never took it, so a feeder comparing against
+        # ``consumed_audio_seconds`` would see a backlog that is not
+        # there and never hold itself back.
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_gate")
+        service = UrunSTTService()
+        # The parent's real send chain runs below; a live pipeline would
+        # set the rate from the transport's audio-in rate.
+        service._sample_rate = 24_000
+        service._session_ready = True
+
+        pushed: list[str] = []
+
+        async def record_push_error(self, error_msg, **kwargs):
+            pushed.append(error_msg)
+
+        monkeypatch.setattr(FrameProcessor, "push_error", record_push_error)
+
+        class DeadSocket:
+            async def send(self, data):
+                raise ConnectionResetError("socket closed")
+
+        monkeypatch.setattr(service, "_websocket", DeadSocket())
+        await service._send_audio(b"aa")
+        assert pushed, "the parent reported the transport failure through push_error"
+        assert service.consumed_audio_seconds == 0.0
+
+        class AliveSocket:
+            def __init__(self):
+                self.sent: list[bytes] = []
+
+            async def send(self, data):
+                self.sent.append(data)
+
+        monkeypatch.setattr(service, "_websocket", AliveSocket())
+        await service._send_audio(b"bb")
+        # The delivered send counts: two bytes of mono s16le at the
+        # send rate.
+        assert service.consumed_audio_seconds == pytest.approx(2 / (24_000 * 2))
+
     async def test_concurrent_cap_error_cannot_fail_a_delivered_step(self, monkeypatch):
         # While the drain awaits a step's send, the frame task can trip
         # the held-back cap — the pipeline is still pumping frames — and

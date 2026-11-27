@@ -15,9 +15,11 @@ commits, so uncommitted interim text is not durable across boundaries.
 
 import asyncio
 import base64
+import json
 import os
 import time
 from collections import deque
+from contextvars import ContextVar
 from typing import Any, Literal
 from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
@@ -52,6 +54,20 @@ to flush held-back audio. Ends either in a clean commit or, past the
 wait, in a loud failure naming what was dropped: the queue exists to
 bridge a sub-second configuration window, so this only trips when the
 session is truly dead."""
+
+_LAST_SEND_DELIVERED: ContextVar[bool | None] = ContextVar(
+    "urun_pipecat_last_send_delivered", default=None
+)
+"""Outcome of the most recent wire send on the calling task.
+
+:meth:`UrunSTTService._ws_send` records here whether the bytes it was
+given actually reached the socket. The held-back-audio drain reads it
+right after each step: a step sends through the parent's
+``_send_audio``/``_commit_audio_buffer``, which swallow the wrapper's
+return value. Task-local by construction — a send running on another
+task records into that task's context and cannot stand in for this
+one's outcome.
+"""
 
 
 class _PendingAudioOverflowError(RuntimeError):
@@ -227,12 +243,12 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         self._pending_audio_bytes = 0
         self._uncommitted_audio = False
         self._pending_overflow = False
-        # Set by ``push_error`` — the parent's transport code reports
-        # send failures through it and returns without raising — and
-        # read by the held-back-audio drain after each step, so a step
-        # that failed keeps its entry queued instead of being popped as
-        # delivered.
-        self._drain_step_failed = False
+        # Bumped by ``push_error`` for every transport error it reports
+        # and never reset, so the held-back-audio drain can tell — with
+        # a monotonic count rather than a shared flag a concurrent send
+        # could clear — whether any error was reported while its step
+        # was in flight.
+        self._push_error_seq = 0
 
         # Audio the service has sent to the endpoint, in seconds —
         # the acknowledgement end of a feeder's pending-audio bound (the
@@ -356,56 +372,83 @@ class UrunSTTService(OpenAIRealtimeSTTService):
             await self._connect()
         return changed
 
-    async def _ws_send(self, message: dict):
+    async def _ws_send(self, message: dict) -> bool:
         """Send a message, keeping ``session.update`` free of the model.
 
         The parent's ``_send_session_update`` builds the transcription
         configuration from the settings, model included; the strip keeps
         the update within the fields the bound session accepts (see
-        :func:`_strip_transcription_model`). An audio append whose send
-        completed stops being pending for a feeder watching
-        :attr:`consumed_audio_seconds`: the ack reads the wire payload,
-        so audio a parent-side resampler still holds back — it retains
-        a tail between calls and clears it after an idle gap — is not
-        counted as sent before it left, and an append the parent
-        dropped at an empty resample is never counted at all.
+        :func:`_strip_transcription_model`).
+
+        The send is owned here rather than delegated to the parent's
+        ``_ws_send`` because the outcome has consumers on both sides of
+        it, and the parent's version cannot serve either of them: it
+        returns without raising on every failure path — including the
+        disconnect window, where it neither sends nor reports — so its
+        callers cannot tell a delivered send from a silently dropped
+        one. An audio append whose send completed stops being pending
+        for a feeder watching :attr:`consumed_audio_seconds` — the ack
+        reads the wire payload, so audio a parent-side resampler still
+        holds back is not counted as sent before it left, and an append
+        the parent dropped at an empty resample is never counted at
+        all — and the held-back-audio drain must not treat a step as
+        delivered on the parent's word alone. This replicates the
+        parent's body (identical on the package's 1.11 floor and the
+        current release) and records the outcome instead: the return
+        value for direct callers, :data:`_LAST_SEND_DELIVERED` for the
+        drain, whose steps send through the parent's ``_send_audio`` and
+        never see the return.
 
         Args:
             message: The message dict to serialize and send.
+
+        Returns:
+            Whether the serialized message reached the socket.
         """
         _strip_transcription_model(message)
-        self._drain_step_failed = False
-        await super()._ws_send(message)
-        if self._drain_step_failed or message.get("type") != "input_audio_buffer.append":
-            return
-        payload = base64.b64decode(message.get("audio") or "")
-        self._consumed_audio_seconds += len(payload) / (OPENAI_SAMPLE_RATE * 2)
+        sent = False
+        try:
+            if not self._disconnecting and self._websocket:
+                await self._websocket.send(json.dumps(message))
+                sent = True
+        except Exception as e:
+            if not (self._disconnecting or not self._websocket):
+                await self.push_error(
+                    error_msg=f"Error sending message: {e}",
+                    exception=e,
+                )
+        _LAST_SEND_DELIVERED.set(sent)
+        if sent and message.get("type") == "input_audio_buffer.append":
+            payload = base64.b64decode(message.get("audio") or "")
+            self._consumed_audio_seconds += len(payload) / (OPENAI_SAMPLE_RATE * 2)
+        return sent
 
     async def push_error(self, error_msg: str, **kwargs):
-        """Flag the transport failure the drain must not treat as delivery.
+        """Count every transport error the held-back-audio drain answers for.
 
         Both supported Pipecat versions report a failed websocket send
         through this hook, inline with the failing send, and return
         without raising, so a completed ``_send_audio``/
         ``_commit_audio_buffer`` call is not proof the bytes reached the
-        server. The send wrapper clears the flag before every send and
-        the held-back-audio drain checks it after every step, so a step
-        that failed keeps its entry queued and its audio unacknowledged.
-        Errors pushed outside a send set the flag harmlessly; the next
-        send re-arms it.
+        server. The count is monotonic on purpose: a shared boolean that
+        a send clears before every attempt can be cleared by one task
+        while another task's failure is still being reported through the
+        awaited ``push_error``, and the drain would then pop a rejected
+        entry as delivered — speech lost and uncounted. An error that
+        lands while a drain step is in flight can only ever raise the
+        count.
 
-        The flag must not blame a step for an error that is not its
-        own. While the drain awaits its send, the frame task can trip
-        the held-back cap, and the parent reports that exception
-        through this same hook from the frame task's context — where a
-        false flag would re-send the step's delivered bytes as
-        duplicate speech and leave the overflow latch set, wedging a
-        healthy session until a reconnect. That error is by
-        construction not a drain-step failure — the drain sends
-        through the parent, never through the held-back path that
-        raises it — so it is recognized by class and skipped for the
-        flag, while still flowing to the parent's error channel
-        unchanged.
+        The held-back cap's own error is exempt (see
+        :class:`_PendingAudioOverflowError`): while the drain awaits its
+        send, the frame task can trip the cap, and the parent reports
+        that exception through this same hook from the frame task's
+        context — where a count bump would fail a step whose bytes went
+        out, re-sending them as duplicate speech and wedging a healthy
+        session until a reconnect. That error is by construction not a
+        drain-step failure — the drain sends through the parent, never
+        through the held-back path that raises it — so it is recognized
+        by class and skipped for the count, while still flowing to the
+        parent's error channel unchanged.
 
         Args:
             error_msg: The error message, as the parent passes it.
@@ -413,7 +456,7 @@ class UrunSTTService(OpenAIRealtimeSTTService):
                 forwarded unchanged.
         """
         if not isinstance(kwargs.get("exception"), _PendingAudioOverflowError):
-            self._drain_step_failed = True
+            self._push_error_seq += 1
         await super().push_error(error_msg, **kwargs)
 
     async def _send_audio(self, audio: bytes):
@@ -501,10 +544,17 @@ class UrunSTTService(OpenAIRealtimeSTTService):
 
         A completed step is not proof of delivery: both supported
         Pipecat versions report a failed websocket send through
-        ``push_error`` and return without raising, so the drain checks
-        the flag after every step and stops at the first failure,
+        ``push_error`` and return without raising, so the drain judges
+        every step by two signals and stops at the first failure,
         leaving the failed entry — and everything queued behind it —
-        queued. The flag skips the held-back cap error (see
+        queued. The first is the step's own send outcome, recorded per
+        send by ``_ws_send`` and read task-locally, so a send running
+        on another task cannot stand in for this one's; the second is
+        the monotonic error count, which rises when any transport error
+        is reported while the step is in flight — including one no code
+        can attribute to the step — because an entry whose delivery is
+        in doubt is re-sent on the recovered session rather than
+        trusted. Both skip the held-back cap error (see
         ``push_error``): a frame task tripping the cap mid-drain cannot
         fail a step whose bytes went out. Every reconnect re-sends
         ``session.update``, whose
@@ -519,20 +569,31 @@ class UrunSTTService(OpenAIRealtimeSTTService):
             evt: The session updated event from the server.
         """
         await super()._handle_session_updated(evt)
-        self._drain_step_failed = False
         while self._pending_audio:
             chunk = self._pending_audio[0]
+            # A step fails when its send is known to have failed —
+            # ``_ws_send`` records ``False`` whenever it was asked to
+            # send and the bytes did not reach the socket, including
+            # the parent's silent disconnect-window no-op — or when an
+            # unattributable error was reported while it was in flight.
+            # ``None`` means the send was never reached: the parent
+            # boundary consumed the entry itself (the 1.11 floor's
+            # resampler emptying a chunk), which no retry can deliver.
             if chunk is None:
+                step_errors = self._push_error_seq
+                _LAST_SEND_DELIVERED.set(None)
                 await super()._commit_audio_buffer()
-                if self._drain_step_failed:
+                if _LAST_SEND_DELIVERED.get() is False or self._push_error_seq != step_errors:
                     return
                 self._uncommitted_audio = any(
                     c is not None for c in self._pending_audio
                 )
                 self._pending_audio.popleft()
                 continue
+            step_errors = self._push_error_seq
+            _LAST_SEND_DELIVERED.set(None)
             await super()._send_audio(chunk)
-            if self._drain_step_failed:
+            if _LAST_SEND_DELIVERED.get() is False or self._push_error_seq != step_errors:
                 return
             self._pending_audio.popleft()
             self._pending_audio_bytes -= len(chunk)

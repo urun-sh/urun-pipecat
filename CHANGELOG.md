@@ -50,7 +50,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     boundary. Uncommitted interim text is not durable across
     boundaries. If the session never configures, input end gives it a
     short bounded window to flush held-back speech and then fails
-    loudly, instead of silently dropping it at teardown.
+    loudly, instead of silently dropping it at teardown. Send accounting
+    reflects what reached the socket: the service owns the wire send, so
+    audio whose send failed — including a send silently dropped once
+    teardown started — is neither counted as sent nor flushed as
+    delivered, and the held-back flush judges each step by its own send
+    outcome plus a monotonic error count that no concurrent send can
+    reset, so a rejected step keeps its entry queued for the recovered
+    session instead of being popped as delivered.
 - `urun_pipecat.UrunRealtimeVoiceService`: a combined speech-to-speech voice
   agent over uRun's realtime voice-agent session
   (`wss://inference.urun.sh/v1/realtime?model=voice-agent`), a thin subclass

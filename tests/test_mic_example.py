@@ -18,6 +18,7 @@ replies or never connects.
 
 import asyncio
 import importlib.util
+import os
 import struct
 import sys
 from pathlib import Path
@@ -298,4 +299,36 @@ class TestSessionFlow:
         assert "error: Error connecting" in out
         assert "limit reached, ending" in out
         assert mic.stopped
+
+
+class TestProbeSuppression:
+    """The PyAudio probe silences only the known chatter, and replays the
+    rest even when the probed initialization raises — the fd-2 swap must
+    never swallow a diagnostic the operator needs."""
+
+    KNOWN_CHATTER = b"ALSA lib pcm probe line\nJackShmReadWritePtr::Init\n"
+    REAL_DIAGNOSTIC = b"a real diagnostic the operator must see\n"
+
+    def _make_noise(self):
+        os.write(2, self.KNOWN_CHATTER + self.REAL_DIAGNOSTIC)
+
+    def test_known_chatter_is_filtered(self, pipecat_mic, capfd):
+        with pipecat_mic.quiet_portaudio_probe():
+            self._make_noise()
+        err = capfd.readouterr().err
+        assert "ALSA lib" not in err
+        assert "JackShmReadWritePtr" not in err
+        assert self.REAL_DIAGNOSTIC.decode() in err
+
+    def test_diagnostics_replay_when_initialization_raises(self, pipecat_mic, capfd):
+        class Boom(Exception):
+            pass
+
+        with pytest.raises(Boom):
+            with pipecat_mic.quiet_portaudio_probe():
+                self._make_noise()
+                raise Boom("speaker initialization failed")
+        # The replay lives in the finally: the unrecognized diagnostic the
+        # captured window held must surface even though the body raised.
+        assert self.REAL_DIAGNOSTIC.decode() in capfd.readouterr().err
 

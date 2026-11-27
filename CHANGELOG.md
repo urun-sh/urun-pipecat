@@ -86,7 +86,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `pip install "urun-pipecat[mic]"` — plus the PipeWire or PortAudio OS
   packages its README names.
 - The microphone example ships inside the wheel and runs as a module from
-  any environment where the package is installed:
+  any environment where the wheel is installed (an editable checkout keeps
+  running the example by its script path, as its README documents):
   `python -m urun_pipecat.examples.mic --check-mic` (keyless capture
   check) or `python -m urun_pipecat.examples.mic` (a session). The wheel
   maps `examples/voice-agent-mic` into `urun_pipecat.examples.voice_agent_mic`

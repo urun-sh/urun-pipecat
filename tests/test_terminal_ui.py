@@ -278,7 +278,13 @@ class TestTerminalWidth:
         import shutil
 
         monkeypatch.setattr(
-            shutil, "get_terminal_size", lambda: os.terminal_size((40, 24))
+            shutil,
+            "get_terminal_size",
+            # Signature-compatible with the real function: pytest's
+            # TerminalWriter calls it with fallback=(80, 24) when the
+            # terminal width is resolved mid-run, and a zero-arg fake
+            # would TypeError out of the whole session.
+            lambda fallback=os.terminal_size((80, 24)): os.terminal_size((40, 24)),
         )
         stream = io.StringIO()
         term = terminal_ui.VoiceTerminal(stream=stream, is_tty=True)
@@ -299,7 +305,9 @@ class TestTerminalWidth:
         import shutil
 
         monkeypatch.setattr(
-            shutil, "get_terminal_size", lambda: os.terminal_size((40, 24))
+            shutil,
+            "get_terminal_size",
+            lambda fallback=os.terminal_size((80, 24)): os.terminal_size((40, 24)),
         )
         stream = io.StringIO()
         term = terminal_ui.VoiceTerminal(stream=stream, is_tty=True)

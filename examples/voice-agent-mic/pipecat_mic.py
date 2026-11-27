@@ -23,7 +23,15 @@ import sys
 import tempfile
 from contextlib import contextmanager
 
-from microphone import SAMPLE_RATE, MicrophoneError, MicStream, select_microphone
+if __package__:
+    # Shipped inside the wheel as urun_pipecat.examples.voice_agent_mic:
+    # resolve the bundled picker by package name, so a stray top-level
+    # `microphone` module (e.g. in the working directory) cannot shadow it.
+    from .microphone import SAMPLE_RATE, MicrophoneError, MicStream, select_microphone
+else:
+    # Run as a plain script from the example directory: the script's own
+    # directory supplies the sibling module.
+    from microphone import SAMPLE_RATE, MicrophoneError, MicStream, select_microphone
 from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
@@ -93,13 +101,16 @@ def quiet_portaudio_probe():
         captured.seek(0)
         noise = captured.read().decode(errors="replace")
         captured.close()
-    leftover = [
-        line
-        for line in noise.splitlines()
-        if line and not line.startswith(_PORTAUDIO_PROBE_CHATTER)
-    ]
-    if leftover:
-        os.write(2, ("\n".join(leftover) + "\n").encode())
+        # Filtering and replay live in the finally: replay must happen even
+        # when the probed initialization raises, so the diagnostics it
+        # captured still surface alongside the exception.
+        leftover = [
+            line
+            for line in noise.splitlines()
+            if line and not line.startswith(_PORTAUDIO_PROBE_CHATTER)
+        ]
+        if leftover:
+            os.write(2, ("\n".join(leftover) + "\n").encode())
 
 
 class MicInputTransport(BaseInputTransport):

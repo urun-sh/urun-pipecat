@@ -252,6 +252,7 @@ class TestSessionFlow:
         # The bounded session shut the capture and the session down.
         assert mic.stopped
         await _wait_until(lambda: voice_server.closed)
+        assert voice_server.closed
         # The milestones read, in order, as concise lines.
         assert (
             out.index("mic: streaming")
@@ -274,6 +275,7 @@ class TestSessionFlow:
             # The bounded session still ended, and shut everything down.
             assert mic.stopped
             await _wait_until(lambda: server.closed)
+            assert server.closed
             assert "mic: streaming" in out
             assert "mic: signal" not in out
             assert "agent: reply" not in out

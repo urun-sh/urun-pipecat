@@ -13,6 +13,7 @@ that the pipeline wiring feeds it.
 
 import shutil
 import sys
+import unicodedata
 
 # Status text per state, in the mockup's voice. The status line is the
 # session's single source of truth on a terminal: one line, replaced in
@@ -85,6 +86,14 @@ class VoiceTerminal:
         # transcript.
         self._agent_spoke = False
         self._agent_text: list[str] = []
+        # A finished text-bearing turn's straggler: transcript deltas that
+        # streamed in after its transcript committed, collected here so
+        # the next boundary commits them on their own line instead of
+        # folding them into the next reply's transcript. Only a turn that
+        # had a transcript collects one (`_collect_straggler`): after a
+        # text-less turn, gap text is the next reply's head.
+        self._straggler: list[str] = []
+        self._collect_straggler = False
         # Per-turn: whether this turn's transcript has been committed
         # already and whether its audio has finished playing — the two
         # completions are independent and can land in either order.
@@ -92,11 +101,13 @@ class VoiceTerminal:
         self._playout_ended = False
         # Lines committed above the live region since the last draw (the
         # queue both renderings drain), the TTY history they accumulate
-        # into, and the rows the last TTY refresh drew — history plus
-        # live — the distance the next refresh rewinds.
+        # into, and the TTY region's shape: the rows the last refresh
+        # drew and the screen row its first drawn line sits on (None
+        # until the first draw anchors the region to the screen bottom).
         self._pending_committed: list[str] = []
         self._history: list[str] = []
         self._region_rows = 0
+        self._region_top: int | None = None
         self._footer_shown = False
         self._mic_note_printed = False
         self._signal_note_printed = False
@@ -140,7 +151,20 @@ class VoiceTerminal:
         self.refresh()
 
     def on_agent_reply(self):
-        """The transport's playout of the reply started: a new turn."""
+        """The transport's playout of the reply started: a new turn.
+
+        Text may legitimately arrive before the playout does, so whatever
+        the buffer already holds belongs to this reply. The one exception
+        is a finished text-bearing turn's straggler — text that streamed
+        in after that turn's transcript committed — which commits here as
+        its own line rather than joining this reply's transcript.
+        """
+        if self._straggler:
+            text = "".join(self._straggler).strip()
+            if text:
+                self._commit("agent", text)
+            self._straggler.clear()
+        self._collect_straggler = False
         self._agent_spoke = True
         self._transcript_committed = False
         self._playout_ended = False
@@ -148,21 +172,50 @@ class VoiceTerminal:
         self.refresh()
 
     def on_agent_text(self, text: str):
-        """A piece of the agent's transcript, streamed or done-derived."""
-        self._agent_text.append(text)
-        self._status_key = "replying"
-        self._live_caption = ("agent", "".join(self._agent_text), False)
+        """A piece of the agent's transcript, streamed or done-derived.
+
+        Text alone does not move the status line: the reply status is
+        playout's to declare, and transcript deltas can arrive before any
+        audio does. Text that arrives between turns is the finished
+        turn's straggler only when that turn actually had a transcript —
+        after a text-less ("audio only") turn, the next reply's text is
+        already on its way, so it buffers for the turn it belongs to.
+        """
+        if self._transcript_committed and self._collect_straggler:
+            self._straggler.append(text)
+            self._live_caption = ("agent", "".join(self._straggler), False)
+        else:
+            self._agent_text.append(text)
+            self._live_caption = ("agent", "".join(self._agent_text), False)
         self.refresh()
 
     def on_agent_transcript_final(self):
         """The turn's transcript is complete: commit it now, independently
         of when the reply's audio finishes playing."""
-        if not self._agent_spoke or self._transcript_committed:
+        text = "".join(self._agent_text).strip()
+        straggler = "".join(self._straggler).strip()
+        if self._transcript_committed:
+            # A final that lands after this turn already committed: the
+            # playout-end fallback beat the transcript endpoint to it, and
+            # text kept streaming in afterwards. The reply played audio,
+            # so the late text is its transcript — committed once, as its
+            # own line, and the buffer clears with it.
+            late = straggler or text
+            if late:
+                self._commit("agent", late)
+                self._straggler.clear()
+                self._agent_text.clear()
+                self._live_caption = None
+                self.refresh()
+            return
+        if not self._agent_spoke:
             return
         self._transcript_committed = True
-        text = "".join(self._agent_text).strip()
         if text:
             self._commit("agent", text)
+            # The turn had a transcript: any text still in flight after
+            # this is its straggler, collected separately.
+            self._collect_straggler = True
         elif self._playout_pending():
             # Audio played (or is still playing) with no transcript: say
             # so rather than invent one.
@@ -185,13 +238,19 @@ class VoiceTerminal:
             text = "".join(self._agent_text).strip()
             if text:
                 self._commit("agent", text)
+                # The turn had a transcript: text still in flight after
+                # this is its straggler, collected separately.
+                self._collect_straggler = True
             else:
                 self._commit("agent", "audio only", grey=True)
             self._agent_text.clear()
             self._live_caption = None
         # The mic is still open; the next turn is the user's again.
         self._agent_spoke = False
-        self._status_key = "listening" if self._mic_streaming else "ready"
+        if self._status_key != "ended":
+            # The session's end is terminal: playout that drains after the
+            # session timer does not bring the status line back to life.
+            self._status_key = "listening" if self._mic_streaming else "ready"
         self.refresh()
 
     def on_agent_turn_ended(self):
@@ -292,29 +351,68 @@ class VoiceTerminal:
     def refresh(self):
         """Redraw: committed lines append above the live region.
 
-        On a terminal the whole region the last refresh drew — every
-        committed line plus the live lines — is rewound over, erased, and
-        rewritten in one write, and the next refresh rewinds the same way.
-        Redrawing the (bounded) history keeps the row arithmetic exact
-        whatever the live region's height does between refreshes, and
-        every drawn line is truncated to one physical row so a wrapped
-        line cannot throw the count off either. Piped output simply writes
-        the committed lines and any state change; the footer prints once.
+        On a terminal the region is anchored to the screen's bottom row:
+        the first refresh scrolls the cursor there, and every line the UI
+        draws lands between that anchor and the bottom. The region never
+        claims more rows than the terminal has — older history leaves the
+        region (into the terminal's own scrollback, via the scrolls the
+        newer lines force) instead of growing a rewind that can no longer
+        reach its origin. Each refresh rewinds over exactly the rows the
+        last one drew, erases them, and rewrites them in one write, so
+        the row arithmetic holds whatever the live region's height does
+        between refreshes. Piped output simply writes the committed lines
+        and any state change; the footer prints once.
         """
         if self._tty:
+            size = shutil.get_terminal_size()
+            width, height = size.columns, max(size.lines, 1)
             self._history.extend(self._pending_committed)
             self._pending_committed.clear()
+            # History beyond one screen can never be redrawn in place; the
+            # scrolls of later refreshes carry it into real scrollback.
+            if len(self._history) > height:
+                del self._history[:-height]
             fresh = self._live_lines()
-            width = shutil.get_terminal_size().columns
-            drawn = [
-                f"\x1b[2K{_fit(line, width)}\n" for line in (*self._history, *fresh)
-            ]
+            drawn = [*self._history, *fresh]
             out = []
-            if self._region_rows:
-                out.append(f"\r\x1b[{self._region_rows}A")
-            out.extend(drawn)
+            top = self._region_top
+            if top is None:
+                # First draw: run the cursor down to the screen's bottom
+                # row — a position every later refresh can rewind from
+                # exactly — and draw upward from there. The newlines push
+                # the shell's own screen into scrollback; nothing above
+                # the anchor is erased.
+                out.append("\n" * (height - 1))
+                top = max(0, height - len(drawn))
+                if len(drawn) > 1:
+                    out.append(f"\r\x1b[{(height - 1) - top}A")
+            elif self._region_rows > 1:
+                # The cursor rests on the region's last drawn row; rewind
+                # to the region's first row and start over.
+                out.append(f"\r\x1b[{self._region_rows - 1}A")
+            # Each drawn line is one physical row (see _fit): erased and
+            # rewritten in place. A region that shrank — a taller terminal,
+            # fewer live rows — erases the rows it no longer fills.
+            stale = max(0, self._region_rows - len(drawn)) if top is not None else 0
+            rows = [f"\x1b[2K{_fit(line, width)}\n" for line in drawn]
+            rows.extend("\x1b[2K\n" for _ in range(stale))
+            if rows:
+                # The cursor rests on the last row the region drew: the
+                # final newline would scroll the region's own top away.
+                rows[-1] = rows[-1][:-1]
+            out.extend(rows)
             self._stream.write("".join(out))
-            self._region_rows = len(self._history) + len(fresh)
+            # The writes may have scrolled the screen: everything above
+            # the region's top leaves first, then the region's own oldest
+            # rows — which are history lines, now in the terminal's
+            # scrollback and never rewritten.
+            written = len(drawn) + stale
+            scrolled = max(0, top + written - height)
+            lost = min(len(self._history), max(0, scrolled - top))
+            if lost:
+                del self._history[:lost]
+            self._region_rows = written - max(0, scrolled - top)
+            self._region_top = max(0, top - scrolled)
         else:
             fresh = self._live_lines()
             for line in self._pending_committed:
@@ -354,22 +452,30 @@ def _fit(text: str, width: int) -> str:
     Every drawn line is truncated so the redraw's row arithmetic holds: a
     line the terminal would wrap occupies extra physical rows, and the
     next refresh's rewind would land short of the region and leave stale
-    fragments behind. Escape sequences style without occupying columns; a
-    truncated line ends with an ellipsis and a reset so nothing after the
-    cut inherits whatever style the body had open.
+    fragments behind. So the text is normalized first — row-breaking
+    control characters become spaces, because a line break inside a drawn
+    line is two rows no matter what the width says — and measured in
+    terminal display cells, where wide characters (CJK, most emoji) take
+    two columns and would wrap despite passing a character count. Escape
+    sequences style without occupying columns; a truncated line ends with
+    an ellipsis and a reset so nothing after the cut inherits whatever
+    style the body had open.
     """
+    text = "".join(
+        " " if (ord(ch) < 32 or ch == "\x7f") and ch != "\x1b" else ch for ch in text
+    )
 
-    def visible_length(s: str) -> int:
+    def cells(s: str) -> int:
         count, i = 0, 0
         while i < len(s):
             if s[i] == "\x1b":
                 i = s.index("m", i) + 1
             else:
-                count += 1
+                count += 2 if unicodedata.east_asian_width(s[i]) in ("W", "F") else 1
                 i += 1
         return count
 
-    if visible_length(text) <= width:
+    if cells(text) <= width:
         return text
     out = []
     visible = 0
@@ -380,8 +486,11 @@ def _fit(text: str, width: int) -> str:
             out.append(text[i:end])
             i = end
         else:
+            w = 2 if unicodedata.east_asian_width(text[i]) in ("W", "F") else 1
+            if visible + w > width - 1:
+                break
             out.append(text[i])
-            visible += 1
+            visible += w
             i += 1
     out.append("…")
     out.append(RESET)

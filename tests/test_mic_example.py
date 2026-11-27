@@ -262,13 +262,15 @@ class TestSessionFlow:
         assert mic.stopped
         await _wait_until(lambda: voice_server.closed)
         assert voice_server.closed
-        # The milestones read, in order, as concise lines.
+        # The milestones read, in order, as concise lines. The reply's
+        # status comes from its playout, which this fake does not drive —
+        # the reply's text is evidenced in the sink instead.
         assert (
             out.index("mic: streaming")
             < out.index("mic: signal")
-            < out.index("agent: reply")
             < out.index("limit reached, ending")
         )
+        assert "agent: reply" not in out
 
     async def test_silence_with_no_reply_still_ends_bounded(self, pipecat_mic, capsys):
         server = await SilentServer(model=DEFAULT_URUN_VOICE_MODEL, api_key=TEST_KEY).start()

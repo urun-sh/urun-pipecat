@@ -20,6 +20,7 @@ import struct
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from loguru import logger
 from pipecat.frames.frames import (
     ErrorFrame,
     InputAudioRawFrame,
@@ -33,6 +34,8 @@ from pipecat.pipeline.worker import PipelineParams
 from pipecat.tests.utils import SleepFrame, run_test
 from websockets.asyncio.server import serve as websocket_serve
 from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
+from websockets.frames import Close
 from websockets.http11 import Response
 
 from urun_pipecat import (
@@ -402,6 +405,55 @@ class TestAdapter:
     def test_unparseable_message_is_dropped(self):
         adapter = _ServerEventAdapter(None)
         assert adapter._adapt("not json") is None
+
+    async def test_normal_close_ends_the_iterator(self):
+        # The parent's receive loop iterates the adapter, so a normal close
+        # must end iteration the way the raw connection's iterator does —
+        # not surface as ConnectionClosedOK, which would log the session's
+        # every clean close as an unexpected exception.
+        class _ClosedWebsocket:
+            async def recv(self):
+                raise ConnectionClosedOK(Close(1000, ""), Close(1000, ""), True)
+
+        adapter = _ServerEventAdapter(_ClosedWebsocket())
+        with pytest.raises(StopAsyncIteration):
+            await adapter.__anext__()
+
+    async def test_abnormal_close_keeps_raising(self):
+        class _BrokenWebsocket:
+            async def recv(self):
+                raise ConnectionClosedError(Close(1006, ""), None, None)
+
+        adapter = _ServerEventAdapter(_BrokenWebsocket())
+        with pytest.raises(ConnectionClosedError):
+            await adapter.__anext__()
+
+    async def test_admission_status_is_reported_not_dropped_silently(self):
+        # The waiting status is the only traffic on a queued dial's socket,
+        # so it must be readable in the log rather than vanish among the
+        # unmodeled events; the terminal verdict is a warning, since the
+        # server closes the socket right after it.
+        records = []
+        handler_id = logger.add(records.append, level="INFO")
+        try:
+            assert self._adapt({"type": "urun.admission", "status": "queued"}) is None
+            assert (
+                self._adapt(
+                    {
+                        "type": "urun.admission",
+                        "status": "rejected",
+                        "reason": "queue-wait budget expired",
+                    }
+                )
+                is None
+            )
+        finally:
+            logger.remove(handler_id)
+        assert any("session admission: queued" in record for record in records)
+        assert any(
+            "session admission: rejected (queue-wait budget expired)" in record
+            for record in records
+        )
 
     def test_thin_response_is_adapted_to_the_installed_model(self):
         # The current version's Response model has every field defaulted, so

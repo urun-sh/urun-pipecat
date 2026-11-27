@@ -18,6 +18,8 @@ import dataclasses
 import json
 import os
 import struct
+from collections import deque
+from collections.abc import Callable
 from typing import Any
 
 from loguru import logger
@@ -172,8 +174,20 @@ class _ServerEventAdapter:
     Everything else passes through untouched.
     """
 
-    def __init__(self, websocket: Any):
+    def __init__(self, websocket: Any, on_session_event: Any = None):
         self._websocket = websocket
+        self._on_session_event = on_session_event
+        # Output items whose transcript already arrived as streamed deltas.
+        # uRun's production endpoint sends only ``response.output_audio_transcript.done``
+        # for an item — no deltas at all — and the parent dispatches only the
+        # delta event, so a done without a delta is rewritten into one; the
+        # item ids that already streamed keep their done untouched, so a
+        # delta-plus-done stream never doubles its text.
+        self._transcript_delta_items: set[str] = set()
+        # Adapted messages waiting to be returned ahead of the next recv, in
+        # order: a synthesized transcript delta must reach the parent before
+        # the done event that triggered it.
+        self._pending: deque[str] = deque()
 
     async def send(self, message: str):
         return await self._websocket.send(message)
@@ -190,8 +204,11 @@ class _ServerEventAdapter:
         # ``recv`` raises ``ConnectionClosedOK`` past the loop otherwise,
         # logging the session's every clean close as an unexpected
         # exception). Mirror that contract: a normal close ends iteration,
-        # an abnormal one keeps raising.
+        # an abnormal one keeps raising. Queued messages go out first, in
+        # order, before the socket is read again.
         while True:
+            if self._pending:
+                return self._pending.popleft()
             try:
                 message = await self._websocket.recv()
             except ConnectionClosedOK:
@@ -208,10 +225,22 @@ class _ServerEventAdapter:
             logger.warning(f"dropping unparseable server event: {message[:120]}")
             return None
         kind = raw.get("type")
+        rewritten = None
         if kind == "response.audio.delta":
             # The legacy alias for output audio; the current event's name.
             raw["type"] = "response.output_audio.delta"
             kind = raw["type"]
+        if kind == "response.output_audio_transcript.delta":
+            # This item's transcript is streaming; its done event must not
+            # synthesize a second copy.
+            item = raw.get("item_id")
+            if item is not None:
+                self._transcript_delta_items.add(item)
+        elif kind == "response.output_audio_transcript.done":
+            rewritten = self._maybe_synthesize_transcript_delta(raw)
+        elif kind == "response.done":
+            # A new response's items start without streamed deltas.
+            self._transcript_delta_items.clear()
         if kind == "urun.admission":
             # The dial's waiting status, sent while the session waits for a
             # seat — the only traffic on the socket until admission, so a
@@ -222,9 +251,14 @@ class _ServerEventAdapter:
             line = f"session admission: {status}" + (f" ({reason})" if reason else "")
             if status in ("rejected", "failed"):
                 logger.warning(line)
+                self._emit_session_event("failed", reason)
             else:
                 logger.info(line)
+                self._emit_session_event("queued", reason)
             return None
+        if kind == "session.updated":
+            # The session is configured: the parent accepts audio from here.
+            self._emit_session_event("ready", None)
         if kind not in _realtime_events._server_event_types:
             logger.debug(f"ignoring server event this Pipecat version has no model for: {kind}")
             return None
@@ -236,7 +270,61 @@ class _ServerEventAdapter:
         except Exception as exc:
             logger.warning(f"dropping unparseable {kind} server event: {exc}")
             return None
+        if rewritten is not None:
+            # The synthesized delta goes out now, so the transcript text
+            # precedes the turn's end; the original done — which the parent
+            # still needs for its turn-end frames — rides the queue and
+            # comes out of ``__anext__`` ahead of the next socket read.
+            self._pending.append(message)
+            return rewritten
         return message
+
+    def _maybe_synthesize_transcript_delta(self, done: dict) -> str | None:
+        """Rewrite a done-only transcript into the delta the parent dispatches.
+
+        The parent's receive loop pushes transcript text only from
+        ``response.output_audio_transcript.delta`` events; its ``.done``
+        branch does not exist. uRun's endpoint, however, sends a done-only
+        transcript — no deltas — so the complete text would otherwise never
+        reach the pipeline as text. A done carrying nonempty text for an
+        item that streamed no deltas is therefore rewritten into one delta
+        event holding the full text, and the original done still passes
+        through after it. An empty done is passed untouched: there is no
+        text, and fabricating a placeholder would be worse than showing
+        none. An item that already streamed deltas is untouched too — its
+        text is already out, and re-sending the transcript would double it.
+        """
+        transcript = done.get("transcript")
+        item = done.get("item_id")
+        if not transcript or not item or item in self._transcript_delta_items:
+            return None
+        self._transcript_delta_items.add(item)
+        delta = {
+            "type": "response.output_audio_transcript.delta",
+            "event_id": f"urun.transcript.done.{done.get('event_id', item)}",
+            "response_id": done.get("response_id", ""),
+            "item_id": item,
+            "output_index": done.get("output_index", 0),
+            "content_index": done.get("content_index", 0),
+            "delta": transcript,
+        }
+        serialized = json.dumps(delta)
+        try:
+            # The same pre-validation every dispatched event gets: an
+            # unparseable rewrite must be dropped, never reach the parent's
+            # loop (whose parser raises on bad events on the floor version).
+            _realtime_events.parse_server_event(serialized)
+        except Exception as exc:
+            logger.warning(f"dropping unsynthesizable transcript delta: {exc}")
+            return None
+        return serialized
+
+    def _emit_session_event(self, event: str, reason: str | None):
+        if self._on_session_event is not None:
+            try:
+                self._on_session_event(event, reason)
+            except Exception as exc:
+                logger.warning(f"session event callback failed: {exc}")
 
 
 class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
@@ -285,6 +373,7 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
         base_url: str = URUN_REALTIME_URL,
         model: str = DEFAULT_URUN_VOICE_MODEL,
         settings: Settings | None = None,
+        session_events: Callable[[str, str | None], None] | None = None,
         **kwargs,
     ):
         """Initialize the service.
@@ -298,6 +387,15 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
                 upgrade time on the connect URL.
             settings: Runtime-updatable settings. A provided ``settings``
                 delta is applied on top of the defaults and wins.
+            session_events: Optional callback for session-level status the
+                frame flow does not carry: ``("queued", reason)`` while the
+                endpoint holds the dial in its admission queue, ``("ready",
+                None)`` once the session is configured and accepts audio,
+                and ``("failed", reason)`` on a terminal admission verdict
+                (the server closes the socket next). Errors during the
+                session still arrive as ``ErrorFrame`` s; this callback is
+                called synchronously from the service's receive task, so
+                it must not block.
 
         Raises:
             ValueError: No API key is available, or the resolved model —
@@ -332,6 +430,7 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
         # floor's streaming resampler holds output back and emits it in
         # bursts, which would arrive at the session bursty instead of paced.
         self._voice_resampler = create_file_resampler()
+        self._session_events = session_events
 
     async def _send_user_audio(self, frame: InputAudioRawFrame):
         """Send user audio at the session's 24 kHz mono, converting what differs.
@@ -372,7 +471,9 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
         """
         await super()._connect()
         if self._websocket is not None:
-            self._websocket = _ServerEventAdapter(self._websocket)
+            self._websocket = _ServerEventAdapter(
+                self._websocket, on_session_event=self._session_events
+            )
 
     async def _ws_send(self, message: dict):
         """Send a message, keeping ``session.update`` free of the model.

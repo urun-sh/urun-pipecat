@@ -44,9 +44,26 @@ dev = [
 example = [
     "pipecat-ai[daily,silero]>=1.11.0,<2.0",
 ]
+# The voice-agent mic example needs only the core package plus these:
+# PyAudio for Pipecat's local speaker transport, and sounddevice (whose
+# macOS and Windows wheels bundle PortAudio) for mic selection on every
+# platform that does not drive capture through PipeWire. Linux capture
+# needs the PipeWire command-line tools instead — see the README.
+mic = [
+    "pyaudio>=0.2.14",
+    'sounddevice>=0.5; sys_platform != "linux"',
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/urun_pipecat"]
+
+# The voice-agent mic example is developed at examples/voice-agent-mic —
+# its module imports the sibling mic picker by name so it also runs as a
+# plain script — and is mapped into the wheel here, so an installed wheel
+# runs it with `python -m urun_pipecat.examples.mic`. Building from an
+# sdist works the same way: the sdist carries the examples directory.
+[tool.hatch.build.targets.wheel.force-include]
+"examples/voice-agent-mic" = "urun_pipecat/examples/voice_agent_mic"
 
 # The README keeps side-by-side matrix venvs (`.venv-current`, `.venv-min`) inside
 # the checkout; hatchling only excludes the default `.venv` name, so they must be

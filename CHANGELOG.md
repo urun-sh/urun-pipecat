@@ -69,12 +69,29 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     rewritten to the current event's name, and on the floor Pipecat
     version a response event whose shape is too thin is completed with the
     fields that version's models require instead of being dropped.
+  - The adapter ends the parent's receive loop cleanly at a normal session
+    close, the way the raw connection's iterator does, so a session's every
+    clean close no longer logs as an unexpected exception.
 - A microphone quickstart for the voice-agent session
   (`examples/voice-agent-mic/` in the repository): the mic is picked with
   the Sense demo picker, captured by PipeWire source name, and fed to a
   three-processor pipeline (`transport.input()`, `UrunRealtimeVoiceService`,
-  `transport.output()`) for a bounded session. Running it takes the
-  `example` extra plus the audio libraries its README names.
+  `transport.output()`) for a bounded session. While it runs, one concise
+  line per milestone — mic streaming, mic signal, agent reply, the bounded
+  end, and any error frame — tells a quiet session apart from a dead one,
+  and PyAudio's ALSA/JACK device-probe chatter stays off the console. An
+  offline test runs the example's own wiring with a synthetic mic, a local
+  fake session, and an in-memory sink, covering speech, silence with no
+  reply, a failed dial, and shutdown. Running it takes the `mic` extra —
+  `pip install "urun-pipecat[mic]"` — plus the PipeWire or PortAudio OS
+  packages its README names.
+- The microphone example ships inside the wheel and runs as a module from
+  any environment where the wheel is installed (an editable checkout keeps
+  running the example by its script path, as its README documents):
+  `python -m urun_pipecat.examples.mic --check-mic` (keyless capture
+  check) or `python -m urun_pipecat.examples.mic` (a session). The wheel
+  maps `examples/voice-agent-mic` into `urun_pipecat.examples.voice_agent_mic`
+  at build time, so the example's source stays in one place.
 - `urun_pipecat.examples.foundational`: a single-file Daily voice pipeline
   (Silero VAD, uRun LLM, `UrunSTTService`, and `UrunTTSService`), with the
   chat/speech base URL, the realtime base URL, and every model selectable

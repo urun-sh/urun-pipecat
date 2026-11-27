@@ -20,20 +20,37 @@ application code never opens a WebSocket.
 
 ## Run it
 
-The example imports the provider from the installed `urun_pipecat` package,
-so run it from a checkout with the package installed, from the repository
-root:
+Install the package with the `mic` extra and run the example as a module:
+
+```sh
+pip install "urun-pipecat[mic]"
+python -m urun_pipecat.examples.mic --check-mic
+```
+
+The `mic` extra installs PyAudio (Pipecat's local speaker transport) and
+sounddevice, whose macOS and Windows wheels bundle PortAudio. From a
+checkout instead, install the package editable and run the script:
 
 ```sh
 uv venv --clear .venv
-uv pip install --python .venv/bin/python -e ".[example]" pyaudio sounddevice
+uv pip install --python .venv/bin/python -e ".[mic]"
 .venv/bin/python examples/voice-agent-mic/pipecat_mic.py --check-mic
 ```
 
-From the example directory instead, use `../../.venv/bin/python`. On Linux
-install `pipewire-bin` for `pw-dump` and `pw-record`, plus PortAudio headers
-for the PyAudio speaker (`portaudio19-dev build-essential` on Ubuntu;
-`brew install portaudio` on macOS).
+From the example directory instead, use `../../.venv/bin/python`.
+
+## Platform prerequisites
+
+Microphone capture runs through PipeWire on Linux and PortAudio elsewhere:
+
+- **Linux** — install the PipeWire command-line tools (`pipewire-bin` on
+  Ubuntu, providing `pw-dump` and `pw-record`), plus the PortAudio
+  development headers for the PyAudio speaker
+  (`portaudio19-dev build-essential`).
+- **macOS** — install PortAudio (`brew install portaudio`), and allow
+  microphone access for your terminal app (System Settings → Privacy &
+  Security → Microphone, then restart the terminal) if capture fails.
+- **Windows** — sounddevice's wheel bundles PortAudio; nothing extra.
 
 ## The keyless check
 
@@ -52,6 +69,23 @@ realtime endpoint once for up to 60 seconds; unlike the Daily room examples
 it needs no room. Pass `--device NODE_NAME` on Linux to select a persistent
 PipeWire source without the menu. Noninteractive runs default to `auto`.
 
+While the session runs, one concise line marks each milestone, so a quiet
+minute is diagnosable at a glance:
+
+```
+mic: streaming                          capture is reaching the session
+mic: signal                             first non-silent mic audio
+agent: reply                            the agent's first reply, about to play
+session: 60s limit reached, ending      the bounded session's end
+error: ...                              anything the pipeline reports, verbatim
+```
+
+Signal with no reply means the endpoint heard nothing it answered;
+streaming with no signal means the source is silent. Errors that used to
+end a session silently — a refused dial, a server error event — print here.
+
 Microphone selection and capture are adapted from the [Sense SDK cheese
 demo](https://github.com/urun-sh/sense-sdk/blob/main/examples/python/cheese_demo.py).
-Pipecat handles speaker playback.
+Pipecat handles speaker playback. On Linux, PyAudio's device probe prints
+ALSA and JACK warnings while the speaker initializes; the example keeps
+that known probe chatter off the console and replays anything else.

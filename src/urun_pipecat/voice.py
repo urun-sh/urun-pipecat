@@ -25,6 +25,7 @@ from pipecat.audio.utils import create_file_resampler
 from pipecat.frames.frames import InputAudioRawFrame
 from pipecat.services.openai.realtime import events as _realtime_events
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
+from websockets.exceptions import ConnectionClosedOK
 
 from .stt import URUN_REALTIME_URL, _is_blank_model
 
@@ -162,6 +163,12 @@ class _ServerEventAdapter:
       response is the only signal that the agent's turn ended, and
       dropping it would wedge the bot's speaking state.
 
+    - uRun's ``urun.admission`` waiting status is dropped (the parent has
+      no model for it) but reported at INFO while the session waits for a
+      seat — the only traffic on the socket until admission — and at
+      WARNING for a terminal verdict, which the server follows by closing
+      the socket.
+
     Everything else passes through untouched.
     """
 
@@ -178,8 +185,17 @@ class _ServerEventAdapter:
         return self
 
     async def __anext__(self):
+        # The parent's receive loop iterates its websocket and relies on the
+        # connection's own iterator ending cleanly at a normal close (its
+        # ``recv`` raises ``ConnectionClosedOK`` past the loop otherwise,
+        # logging the session's every clean close as an unexpected
+        # exception). Mirror that contract: a normal close ends iteration,
+        # an abnormal one keeps raising.
         while True:
-            message = await self._websocket.recv()
+            try:
+                message = await self._websocket.recv()
+            except ConnectionClosedOK:
+                raise StopAsyncIteration
             adapted = self._adapt(message)
             if adapted is not None:
                 return adapted
@@ -196,6 +212,19 @@ class _ServerEventAdapter:
             # The legacy alias for output audio; the current event's name.
             raw["type"] = "response.output_audio.delta"
             kind = raw["type"]
+        if kind == "urun.admission":
+            # The dial's waiting status, sent while the session waits for a
+            # seat — the only traffic on the socket until admission, so a
+            # queued wait must not look like a dead session. Terminal
+            # verdicts are loud: a rejected wait closes the socket next.
+            status = raw.get("status")
+            reason = raw.get("reason")
+            line = f"session admission: {status}" + (f" ({reason})" if reason else "")
+            if status in ("rejected", "failed"):
+                logger.warning(line)
+            else:
+                logger.info(line)
+            return None
         if kind not in _realtime_events._server_event_types:
             logger.debug(f"ignoring server event this Pipecat version has no model for: {kind}")
             return None

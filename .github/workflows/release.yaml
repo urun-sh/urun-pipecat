@@ -134,15 +134,27 @@ jobs:
           cd "$RUNNER_TEMP/py-consumer"
           .venv/bin/python - <<'PY'
           import os
+          import subprocess
+          import sys
 
           import urun_pipecat
           from urun_pipecat import llm, stt, tts
+          # The wheel must carry the mapped voice-agent mic example, and its
+          # module must resolve the bundled picker by package-relative import.
+          from urun_pipecat.examples.voice_agent_mic import pipecat_mic
 
           assert urun_pipecat.__version__ == os.environ["VERSION"], (
               urun_pipecat.__version__,
               os.environ["VERSION"],
           )
           print("clean consumer imports urun_pipecat", urun_pipecat.__version__)
+          # The short `python -m` entry point must come up and parse args
+          # from the installed wheel alone.
+          subprocess.run(
+              [sys.executable, "-m", "urun_pipecat.examples.mic", "--help"],
+              check=True,
+          )
+          print("clean consumer runs urun_pipecat.examples.mic --help")
           PY
 
   publish:

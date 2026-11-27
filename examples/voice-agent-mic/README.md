@@ -69,6 +69,23 @@ realtime endpoint once for up to 60 seconds; unlike the Daily room examples
 it needs no room. Pass `--device NODE_NAME` on Linux to select a persistent
 PipeWire source without the menu. Noninteractive runs default to `auto`.
 
+While the session runs, one concise line marks each milestone, so a quiet
+minute is diagnosable at a glance:
+
+```
+mic: streaming                          capture is reaching the session
+mic: signal                             first non-silent mic audio
+agent: reply                            the agent's first reply, about to play
+session: 60s limit reached, ending      the bounded session's end
+error: ...                              anything the pipeline reports, verbatim
+```
+
+Signal with no reply means the endpoint heard nothing it answered;
+streaming with no signal means the source is silent. Errors that used to
+end a session silently — a refused dial, a server error event — print here.
+
 Microphone selection and capture are adapted from the [Sense SDK cheese
 demo](https://github.com/urun-sh/sense-sdk/blob/main/examples/python/cheese_demo.py).
-Pipecat handles speaker playback.
+Pipecat handles speaker playback. On Linux, PyAudio's device probe prints
+ALSA and JACK warnings while the speaker initializes; the example keeps
+that known probe chatter off the console and replays anything else.

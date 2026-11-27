@@ -73,8 +73,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   (`examples/voice-agent-mic/` in the repository): the mic is picked with
   the Sense demo picker, captured by PipeWire source name, and fed to a
   three-processor pipeline (`transport.input()`, `UrunRealtimeVoiceService`,
-  `transport.output()`) for a bounded session. Running it takes the
-  `example` extra plus the audio libraries its README names.
+  `transport.output()`) for a bounded session. Running it takes the new
+  `mic` extra — `pip install "urun-pipecat[mic]"` — plus the PipeWire or
+  PortAudio OS packages its README names.
+- The microphone example ships inside the wheel and runs as a module from
+  any environment where the package is installed:
+  `python -m urun_pipecat.examples.mic --check-mic` (keyless capture
+  check) or `python -m urun_pipecat.examples.mic` (a session). The wheel
+  maps `examples/voice-agent-mic` into `urun_pipecat.examples.voice_agent_mic`
+  at build time, so the example's source stays in one place.
 - `urun_pipecat.examples.foundational`: a single-file Daily voice pipeline
   (Silero VAD, uRun LLM, `UrunSTTService`, and `UrunTTSService`), with the
   chat/speech base URL, the realtime base URL, and every model selectable

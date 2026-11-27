@@ -20,20 +20,37 @@ application code never opens a WebSocket.
 
 ## Run it
 
-The example imports the provider from the installed `urun_pipecat` package,
-so run it from a checkout with the package installed, from the repository
-root:
+Install the package with the `mic` extra and run the example as a module:
+
+```sh
+pip install "urun-pipecat[mic]"
+python -m urun_pipecat.examples.mic --check-mic
+```
+
+The `mic` extra installs PyAudio (Pipecat's local speaker transport) and
+sounddevice, whose macOS and Windows wheels bundle PortAudio. From a
+checkout instead, install the package editable and run the script:
 
 ```sh
 uv venv --clear .venv
-uv pip install --python .venv/bin/python -e ".[example]" pyaudio sounddevice
+uv pip install --python .venv/bin/python -e ".[mic]"
 .venv/bin/python examples/voice-agent-mic/pipecat_mic.py --check-mic
 ```
 
-From the example directory instead, use `../../.venv/bin/python`. On Linux
-install `pipewire-bin` for `pw-dump` and `pw-record`, plus PortAudio headers
-for the PyAudio speaker (`portaudio19-dev build-essential` on Ubuntu;
-`brew install portaudio` on macOS).
+From the example directory instead, use `../../.venv/bin/python`.
+
+## Platform prerequisites
+
+Microphone capture runs through PipeWire on Linux and PortAudio elsewhere:
+
+- **Linux** — install the PipeWire command-line tools (`pipewire-bin` on
+  Ubuntu, providing `pw-dump` and `pw-record`), plus the PortAudio
+  development headers for the PyAudio speaker
+  (`portaudio19-dev build-essential`).
+- **macOS** — install PortAudio (`brew install portaudio`), and allow
+  microphone access for your terminal app (System Settings → Privacy &
+  Security → Microphone, then restart the terminal) if capture fails.
+- **Windows** — sounddevice's wheel bundles PortAudio; nothing extra.
 
 ## The keyless check
 

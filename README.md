@@ -115,6 +115,7 @@ Optional extras:
 | --- | --- | --- |
 | *(none)* | the package alone | using the services in your own pipeline |
 | `[example]` | the `daily` and `silero` Pipecat extras the shipped examples need | running `urun_pipecat.examples.*` |
+| `[mic]` | PyAudio and sounddevice on top of the core package | the voice-agent microphone example (`python -m urun_pipecat.examples.mic`) |
 | `[dev]` | pytest and the test doubles | working on the package itself |
 
 ## Quickstart
@@ -199,6 +200,10 @@ pipelines:
 - [`urun_pipecat/examples/colocated.py`](src/urun_pipecat/examples/colocated.py)
   — the same pipeline, colocated onto one speech-to-speech session (next
   section).
+- [`examples/voice-agent-mic`](examples/voice-agent-mic/README.md), shipped
+  as `urun_pipecat.examples.mic` — talk to the combined `voice-agent`
+  endpoint with your microphone and speakers through
+  `UrunRealtimeVoiceService`.
 
 ## Three ways to run a voice pipeline
 
@@ -344,6 +349,13 @@ python -m urun_pipecat.examples.foundational
 # 16-bit 24 kHz PCM — convert with `ffmpeg -i input.wav -ar 24000 -ac 1
 # -c:a pcm_s16le input-24k.wav`.
 python -m urun_pipecat.examples.recorded input-24k.wav
+
+# Or talk to the combined voice-agent with your microphone and speakers
+# (real hardware, and the PipeWire/PortAudio prerequisites described in
+# the [mic example's README](examples/voice-agent-mic/README.md)):
+pip install "urun-pipecat[mic]"
+python -m urun_pipecat.examples.mic --check-mic   # keyless two-second capture check
+python -m urun_pipecat.examples.mic               # a 60-second voice session
 ```
 
 ## Models

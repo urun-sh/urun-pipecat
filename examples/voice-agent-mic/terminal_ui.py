@@ -94,6 +94,10 @@ class VoiceTerminal:
         # text-less turn, gap text is the next reply's head.
         self._straggler: list[str] = []
         self._collect_straggler = False
+        # Whether this turn's transcript endpoint has answered with text.
+        # Past that point the reply's text stream is complete, so once
+        # its playout drains too, further text is the next reply's.
+        self._transcript_final_seen = False
         # Per-turn: whether this turn's transcript has been committed
         # already and whether its audio has finished playing — the two
         # completions are independent and can land in either order.
@@ -165,6 +169,7 @@ class VoiceTerminal:
                 self._commit("agent", text)
             self._straggler.clear()
         self._collect_straggler = False
+        self._transcript_final_seen = False
         self._agent_spoke = True
         self._transcript_committed = False
         self._playout_ended = False
@@ -176,12 +181,14 @@ class VoiceTerminal:
 
         Text alone does not move the status line: the reply status is
         playout's to declare, and transcript deltas can arrive before any
-        audio does. Text that arrives between turns is the finished
-        turn's straggler only when that turn actually had a transcript —
-        after a text-less ("audio only") turn, the next reply's text is
-        already on its way, so it buffers for the turn it belongs to.
+        audio does. Text that arrives mid-turn but after this turn's
+        transcript committed is that turn's straggler; once the turn is
+        over — its endpoint answered and its playout drained — new text
+        is the next reply's own head, buffering for the turn it belongs
+        to.
         """
-        if self._transcript_committed and self._collect_straggler:
+        turn_over = self._transcript_final_seen and self._playout_ended
+        if self._transcript_committed and self._collect_straggler and not turn_over:
             self._straggler.append(text)
             self._live_caption = ("agent", "".join(self._straggler), False)
         else:
@@ -200,6 +207,7 @@ class VoiceTerminal:
             # text kept streaming in afterwards. The reply played audio,
             # so the late text is its transcript — committed once, as its
             # own line, and the buffer clears with it.
+            self._transcript_final_seen = True
             late = straggler or text
             if late:
                 self._commit("agent", late)
@@ -214,8 +222,11 @@ class VoiceTerminal:
         if text:
             self._commit("agent", text)
             # The turn had a transcript: any text still in flight after
-            # this is its straggler, collected separately.
+            # this is its straggler, collected separately — until the
+            # turn closes (endpoint answered and playout drained), after
+            # which new text is the next reply's own.
             self._collect_straggler = True
+            self._transcript_final_seen = True
         elif self._playout_pending():
             # Audio played (or is still playing) with no transcript: say
             # so rather than invent one.
@@ -238,8 +249,11 @@ class VoiceTerminal:
             text = "".join(self._agent_text).strip()
             if text:
                 self._commit("agent", text)
-                # The turn had a transcript: text still in flight after
-                # this is its straggler, collected separately.
+                # The turn had a transcript: any text still in flight
+                # after this is its straggler, collected separately. The
+                # transcript endpoint has not answered yet, so
+                # `_transcript_final_seen` stays False and the gap text
+                # stays this turn's until its final lands.
                 self._collect_straggler = True
             else:
                 self._commit("agent", "audio only", grey=True)

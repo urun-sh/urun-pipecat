@@ -405,6 +405,27 @@ class TestLateTranscript:
         assert "thereFive" not in out  # never joined into one line
         assert out.index("agent: there") < out.index("agent: Five.")
 
+    def test_early_text_of_the_next_reply_joins_its_own_transcript(self, terminal_ui):
+        # A text-bearing turn is fully over — its transcript endpoint
+        # answered and its playout drained: text arriving before the next
+        # playout is that reply's own transcript, buffered for it. It must
+        # not commit as a straggler line at the boundary, and the next
+        # reply must not fall back to "audio only" when its transcript
+        # already arrived.
+        stream = io.StringIO()
+        term = terminal_ui.VoiceTerminal(stream=stream, is_tty=False)
+        term.on_agent_reply()
+        term.on_agent_text("Hello")
+        term.on_agent_transcript_final()  # commits "Hello"
+        term.on_agent_playout_ended()  # the turn is over
+        term.on_agent_text("Five.")  # the next reply, early
+        term.on_agent_reply()
+        term.on_agent_transcript_final()  # the next reply's transcript arrived
+        out = stream.getvalue()
+        assert out.count("audio only") == 0
+        assert out.count("agent: Five.") == 1
+        assert "agent: Hello" in out
+
     def test_text_after_a_textless_turn_belongs_to_the_next_reply(self, terminal_ui):
         # After a turn that committed "audio only", text arriving before
         # the next playout is that reply's own head, not a straggler.

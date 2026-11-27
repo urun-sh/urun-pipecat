@@ -56,6 +56,12 @@ end races the connection teardown and may not be observed without an
 error, so a pipeline that must observe every final should end input
 on a VAD-stop boundary.
 
+The service also exposes `consumed_audio_seconds`: the audio it has
+actually handed to the endpoint, counting sends that completed — the
+input task's direct sends and the held-back audio the configuration
+drain delivers. A feeder can subtract it from what it pushed to know
+how much of its audio is still queued and bound that backlog.
+
 ```python
 from urun_pipecat import UrunSTTService
 

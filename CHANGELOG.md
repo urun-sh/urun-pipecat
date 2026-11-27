@@ -114,6 +114,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   on any window size. If the transcription endpoint refuses the session
   (HTTP 401/402), captions disable on the first refusal with one short
   notice and the voice session continues — no retries, no held-back audio.
+  If the transcription endpoint instead falls behind real time, the lane
+  drops mic chunks rather than banking them — one notice reports the
+  shortfall, captions catch up when the endpoint does, and no more than
+  about ten seconds of audio is ever queued between the capture and the
+  endpoint.
   When stdout is not a terminal the same states render as plain readable
   lines, and logs stay quiet by default: the caption lane's STT
   diagnostics no longer interleave with the redraw while the voice

@@ -18,6 +18,12 @@ session latency, and it holds at every stage:
   transcription endpoint is slow and the caption lane falls behind, the
   newest chunk is dropped and the shortfall is reported once through the
   error callback — capture timing is never touched.
+- The pump that turns queued chunks into pipeline frames holds itself
+  back while audio has not reached the endpoint yet (the service's sent
+  count against what was pushed), so a send slower than capture cannot
+  bank unbounded audio in pipecat's inter-processor queues or in the
+  service's held-back queue; the hold-back is what fills ``feed``'s
+  queue and triggers the drop notice above.
 - ``start`` spawns the caption pipeline and returns without waiting for
   the transcription session to dial, configure, or confirm anything.
 - ``stop`` ends the pipeline and gives it a bounded window to close
@@ -73,6 +79,27 @@ FEED_QUEUE_CHUNKS = 150
 """Mic chunks ``feed`` may queue before dropping: about six seconds at
 the picker's 40 ms blocks. Enough to ride out a slow transcription
 endpoint without growing without bound."""
+
+PIPELINE_PENDING_SECONDS = 10.0
+"""Audio the caption pipeline may hold beyond what the transcription
+service has sent to the endpoint, in seconds at the pipeline's rate.
+
+``feed``'s queue bounds what the lane accepts; this bounds what it has
+already handed to the pipeline. Neither pipecat's inter-processor
+queues nor the transcription service's held-back audio are bounded
+tightly enough to keep captions live on their own, so a transcription
+send slower than capture would otherwise bank audio there invisibly —
+``feed``'s queue would stay empty and its overload notice would never
+fire. The service counts the audio it has actually sent
+(``consumed_audio_seconds``), so the pending audio here covers
+everything still queued between the pump and the endpoint. When it
+passes the cap, the pump stops feeding the pipeline until the service
+sends again; ``feed``'s queue then fills, and the existing overload
+notice reports the shortfall once (re-arming when the lane catches up).
+A recovery burst can briefly hold up to the cap plus ``feed``'s queue
+depth, still bounded."""
+
+_PENDING_POLL_INTERVAL = 0.05
 
 STOP_TIMEOUT_SECS = 5.0
 """The bounded window ``stop`` gives the caption pipeline to close
@@ -183,7 +210,11 @@ class _ChunkSource(FrameProcessor):
 
     Runs at the caption pipeline's own pace: ``feed`` only fills the
     queue, so neither the endpoint's speed nor the pipeline's backlog
-    can reach back into the capture loop.
+    can reach back into the capture loop. The pump also holds itself
+    back while the pipeline is behind on audio — pipecat queues frames
+    between processors without bound, so a transcription send slower
+    than capture would otherwise bank audio there invisibly (see
+    :data:`PIPELINE_PENDING_SECONDS`).
     """
 
     def __init__(self, captions: "UserCaptions"):
@@ -214,6 +245,7 @@ class _ChunkSource(FrameProcessor):
     async def _pump(self):
         queue = self._captions._queue
         while True:
+            await self._await_pipeline_capacity()
             chunk = await queue.get()
             if self._captions._overloaded and queue.empty():
                 # The lane caught up: a fresh overload reports afresh.
@@ -225,6 +257,28 @@ class _ChunkSource(FrameProcessor):
                 continue
             if audio:
                 await self.push_frame(InputAudioRawFrame(audio, VAD_SAMPLE_RATE, 1))
+                self._captions._pushed_audio_seconds += len(audio) / (VAD_SAMPLE_RATE * 2)
+
+    async def _await_pipeline_capacity(self):
+        """Hold back while the pipeline is behind on the audio it was given.
+
+        Pending audio is what the pump pushed minus what the
+        transcription service has actually sent — its
+        ``consumed_audio_seconds`` counts completed sends, so the
+        difference is every bit of audio still queued between the pump
+        and the endpoint: pipecat's inter-processor queues, the
+        service's held-back audio, and sends still in flight. Past the
+        cap the pump stops pulling: ``feed``'s bounded queue fills, its
+        drops report the overload once, and both recover when the
+        service catches up. The wait polls because the counter moves in
+        per-frame steps, and it stays cancellable so ``stop`` remains
+        bounded.
+        """
+        service = self._captions._service
+        if service is None:
+            return
+        while self._captions._pipeline_pending_seconds() > PIPELINE_PENDING_SECONDS:
+            await asyncio.sleep(_PENDING_POLL_INTERVAL)
 
     async def _stop_pump(self):
         if self._pump_task:
@@ -306,6 +360,23 @@ class UserCaptions:
         self._failing = False
         self._overloaded = False
         self._dropped = 0
+        # The transcription service the pipeline runs, set when the
+        # pipeline is built: the pump reads its consumption count to
+        # bound the audio queued across the processors' handoff.
+        self._service: FrameProcessor | None = None
+        # Audio this lane has pushed into its pipeline, in seconds at the
+        # pipeline's rate — the producer side of the pending-audio bound
+        # (the service's ``consumed_audio_seconds`` is the ack side).
+        self._pushed_audio_seconds = 0.0
+
+    def _pipeline_pending_seconds(self) -> float:
+        """Audio pushed into the pipeline but not yet sent by the
+        transcription service, in seconds — the backlog the pump's cap
+        bounds (see :data:`PIPELINE_PENDING_SECONDS`)."""
+        service = self._service
+        if service is None:
+            return 0.0
+        return max(0.0, self._pushed_audio_seconds - service.consumed_audio_seconds)
 
     def on_error_frame(self, message: str) -> None:
         """Route one error frame from the pipeline.
@@ -481,6 +552,7 @@ class UserCaptions:
             # which reports it once and closes the lane.
             reconnect_on_error=False,
         )
+        self._service = service
         worker = PipelineWorker(
             Pipeline(
                 [

@@ -9,7 +9,9 @@ contract the UI wiring depends on: the module imports and builds with no
 STT work, interim events carry the turn's running partial (not raw
 fragments) and the final closes the turn exactly once, every VAD
 boundary is its own committed turn, a slow or hung transcription
-endpoint can never block ``feed`` or ``stop``, and caption-lane failure
+endpoint can never block ``feed`` or ``stop``, the audio stuck between
+the lane and the transcription service stays bounded while the endpoint
+stalls and drains once it catches up, and caption-lane failure
 surfaces through the error callback without taking the lane down
 ungracefully. Everything runs against a local fake of the transcription
 wire and a deterministic VAD — no hardware, no network beyond loopback,
@@ -360,3 +362,106 @@ class TestIsolation:
             await lane.stop()
         lane.feed(_speak_chunk())  # Ignored, without raising.
         assert any(final for _, final in events)
+
+
+def _stall_appends(monkeypatch):
+    """Hold every audio append after configuration on a gate.
+
+    The dial and its session configuration pass through; only audio is
+    stalled, like a transcription endpoint that accepted the session and
+    then stopped draining. Returns the gate that releases the appends.
+    """
+    from urun_pipecat.stt import UrunSTTService
+
+    original_send = UrunSTTService._ws_send
+    gate = asyncio.Event()
+
+    async def stalled_send(self, message):
+        if "input_audio_buffer" in str(message):
+            await gate.wait()
+        await original_send(self, message)
+
+    monkeypatch.setattr(UrunSTTService, "_ws_send", stalled_send)
+    return gate
+
+
+class TestPipelineBacklog:
+    """The pump bounds the audio queued across pipecat's unbounded
+    inter-processor handoff, and a stalled send cannot hold ``stop``."""
+
+    async def test_a_stalled_send_keeps_the_pipeline_backlog_bounded(
+        self, captions, stt_server, monkeypatch
+    ):
+        gate = _stall_appends(monkeypatch)
+
+        events: list[tuple[str, bool]] = []
+        errors: list[str] = []
+        lane = _build(captions, stt_server, events, errors)
+        try:
+            await lane.start()
+            # Forty seconds of speech, faster than capture, into a send
+            # that never takes audio: the pipeline's pending bound is
+            # reached first, then the feed queue fills, then chunks
+            # drop — with the shortfall reported exactly once.
+            for _ in range(1000):
+                lane.feed(_speak_chunk())
+                await asyncio.sleep(0.002)
+            await _wait_until(lambda: any("fell behind" in e for e in errors))
+            assert sum("fell behind" in e for e in errors) == 1
+            assert lane._dropped > 0
+            # The audio stuck between the lane and the transcription
+            # service stays at the cap, no matter how long the feed runs.
+            assert lane._pipeline_pending_seconds() <= (
+                captions.PIPELINE_PENDING_SECONDS + CHUNK_SECONDS + 0.2
+            )
+        finally:
+            started = time.monotonic()
+            await lane.stop()
+            elapsed = time.monotonic() - started
+            # Release the test's own gate: whatever send is still parked
+            # on it unwinds with the (already closed) session instead of
+            # outliving the test.
+            gate.set()
+        # The send is hung mid-flight: the graceful window expires and
+        # the bounded cancel finishes the teardown.
+        assert elapsed < (captions.STOP_TIMEOUT_SECS + captions.STOP_CANCEL_SECS + 1.0)
+
+    async def test_the_pipeline_recovers_when_the_endpoint_catches_up(
+        self, captions, stt_server, monkeypatch
+    ):
+        gate = _stall_appends(monkeypatch)
+
+        events: list[tuple[str, bool]] = []
+        errors: list[str] = []
+        lane = _build(captions, stt_server, events, errors)
+        try:
+            await lane.start()
+            for _ in range(1000):
+                lane.feed(_speak_chunk())
+                await asyncio.sleep(0.002)
+            await _wait_until(lambda: any("fell behind" in e for e in errors))
+            dropped_at_stall = lane._dropped
+            gate.set()
+            # The endpoint drains: the service takes the queued audio in,
+            # the pump resumes, the feed queue empties, and no new drops
+            # happen on the way back down.
+            await _wait_until(
+                lambda: lane._queue.empty()
+                and lane._pipeline_pending_seconds() < 1.0,
+                timeout=15.0,
+            )
+            await asyncio.sleep(0.2)
+            assert lane._dropped == dropped_at_stall
+            # A paced silence tail closes the held-back turn, so captions
+            # still commit once the endpoint is live again.
+            for _ in range(30):
+                lane.feed(_silence_chunk())
+                await asyncio.sleep(CHUNK_SECONDS)
+            await _wait_until(lambda: any(final for _, final in events), timeout=10.0)
+        finally:
+            gate.set()  # A failed assert before the release must not hang teardown.
+            started = time.monotonic()
+            await lane.stop()
+            # With the endpoint live again the teardown is quick, not a
+            # bounded wait.
+            assert time.monotonic() - started < 1.0

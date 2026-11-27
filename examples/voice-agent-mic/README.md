@@ -93,6 +93,11 @@ streaming. Below the status line, what was said appears as captions:
   endpoint refuses the session — a payment/quota `402`, an auth `401` —
   captions disable on the first refusal: one short notice explains it, the
   voice session continues untouched, and nothing retries.
+- **If the transcription endpoint falls behind real time** — slower than
+  you speak for long enough — the caption lane drops mic chunks instead
+  of banking them: one notice reports the shortfall, captions catch up
+  when the endpoint does, and no more than about ten seconds of audio is
+  ever queued between the capture and the endpoint.
 - **The agent's text appears when the endpoint sends a transcript.** uRun's
   endpoint may deliver it streamed or as one final block; both display. If
   a reply carries no transcript at all, the turn shows "audio only" rather

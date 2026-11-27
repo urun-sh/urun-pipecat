@@ -14,6 +14,7 @@ commits, so uncommitted interim text is not durable across boundaries.
 """
 
 import asyncio
+import base64
 import os
 import time
 from collections import deque
@@ -21,6 +22,7 @@ from typing import Any, Literal
 from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
 from pipecat.frames.frames import EndFrame, ErrorFrame
+from pipecat.services.openai._constants import OPENAI_SAMPLE_RATE
 from pipecat.services.openai.stt import OpenAIRealtimeSTTService, OpenAIRealtimeSTTSettings
 from pipecat.services.settings import STTSettings
 from pipecat.transcriptions.language import Language
@@ -235,11 +237,12 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         # Audio the service has sent to the endpoint, in seconds —
         # the acknowledgement end of a feeder's pending-audio bound (the
         # voice-agent mic example's caption lane caps its backlog with
-        # this). Counted when a send completes, so audio the service
-        # holds back — before the session is configured, or behind a
-        # stalled send — stays pending from a feeder's perspective.
-        # Set before the parent's ``__init__`` like the other pre-init
-        # state.
+        # this). Counted per wire append that completed, in
+        # :meth:`_ws_send`, so audio held back anywhere before the
+        # socket — the pre-configuration queue, pipecat's inter-processor
+        # queues, a parent-side resampler's retention — stays pending
+        # from a feeder's perspective. Set before the parent's
+        # ``__init__`` like the other pre-init state.
         self._consumed_audio_seconds = 0.0
 
         super().__init__(
@@ -249,44 +252,20 @@ class UrunSTTService(OpenAIRealtimeSTTService):
             **kwargs,
         )
 
-    def _send_audio_rate(self) -> int:
-        """The sample rate of the audio bytes reaching ``_send_audio``.
-
-        The Pipecat versions that resample upstream of the service hand
-        it ``send_sample_rate`` audio; the ones that resample inside the
-        parent's send hand it the pipeline's input rate (``sample_rate``).
-        Zero before the pipeline has set the service up.
-        """
-        rate = getattr(self, "send_sample_rate", 0)
-        return rate if rate else self.sample_rate
-
-    def _ack_audio_sent(self, audio: bytes) -> None:
-        """Count audio as sent, once its send call has completed.
-
-        The audio has left for the endpoint, so it stops being pending
-        for a feeder watching :attr:`consumed_audio_seconds`. Skipped
-        while the sample rate is unknown (no pipeline setup yet, as in
-        unit tests that drive the send path directly): seconds cannot
-        be computed from bytes without it, and guessing would corrupt
-        the count.
-        """
-        rate = self._send_audio_rate()
-        if rate > 0:
-            self._consumed_audio_seconds += len(audio) / (rate * 2)
-
     @property
     def consumed_audio_seconds(self) -> float:
         """Audio this service has handed to the endpoint so far, in seconds.
 
-        Counts every send that completed — the input task's direct
-        sends and the held-back audio the configuration drain delivers.
-        Audio the service still holds back does not count: from a
-        feeder's perspective it is still pending, whether it sits in
-        pipecat's inter-processor queue, in this service's held-back
-        queue, or in a send that has not completed. A feeder that
-        counts what it pushed can compare against this to know how much
-        of its audio has not reached the endpoint yet, and hold back
-        when that grows past its own bound.
+        Counts every audio append whose send completed — the input
+        task's direct sends and the held-back audio the configuration
+        drain delivers, measured as the bytes that actually reached the
+        session. Audio the service still holds back does not count:
+        from a feeder's perspective it is still pending, whether it
+        sits in pipecat's inter-processor queues, in this service's
+        held-back queue, or in a parent-side resampler's retention. A
+        feeder that counts what it pushed can compare against this to
+        know how much of its audio has not reached the endpoint yet,
+        and hold back when that grows past its own bound.
         """
         return self._consumed_audio_seconds
 
@@ -383,13 +362,24 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         The parent's ``_send_session_update`` builds the transcription
         configuration from the settings, model included; the strip keeps
         the update within the fields the bound session accepts (see
-        :func:`_strip_transcription_model`).
+        :func:`_strip_transcription_model`). An audio append whose send
+        completed stops being pending for a feeder watching
+        :attr:`consumed_audio_seconds`: the ack reads the wire payload,
+        so audio a parent-side resampler still holds back — it retains
+        a tail between calls and clears it after an idle gap — is not
+        counted as sent before it left, and an append the parent
+        dropped at an empty resample is never counted at all.
 
         Args:
             message: The message dict to serialize and send.
         """
         _strip_transcription_model(message)
+        self._drain_step_failed = False
         await super()._ws_send(message)
+        if self._drain_step_failed or message.get("type") != "input_audio_buffer.append":
+            return
+        payload = base64.b64decode(message.get("audio") or "")
+        self._consumed_audio_seconds += len(payload) / (OPENAI_SAMPLE_RATE * 2)
 
     async def push_error(self, error_msg: str, **kwargs):
         """Flag the transport failure the drain must not treat as delivery.
@@ -398,10 +388,11 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         through this hook, inline with the failing send, and return
         without raising, so a completed ``_send_audio``/
         ``_commit_audio_buffer`` call is not proof the bytes reached the
-        server. The held-back-audio drain clears the flag before its
-        first step and checks it after every one, so a step that failed
-        keeps its entry queued. Errors pushed outside a drain set the
-        flag harmlessly; the next drain re-arms it.
+        server. The send wrapper clears the flag before every send and
+        the held-back-audio drain checks it after every step, so a step
+        that failed keeps its entry queued and its audio unacknowledged.
+        Errors pushed outside a send set the flag harmlessly; the next
+        send re-arms it.
 
         The flag must not blame a step for an error that is not its
         own. While the drain awaits its send, the frame task can trip
@@ -474,16 +465,7 @@ class UrunSTTService(OpenAIRealtimeSTTService):
             self._pending_audio.append(audio)
             self._pending_audio_bytes += len(audio)
             return
-        # A failed send is reported through ``push_error`` and returns
-        # without raising on both supported Pipecat versions, so the
-        # latch — the same signal the drain checks after each step —
-        # tells a completed send from a failed one. Only a completed
-        # send stops being pending for a feeder: audio the endpoint
-        # never took stays queued in it.
-        self._drain_step_failed = False
         await super()._send_audio(audio)
-        if not self._drain_step_failed:
-            self._ack_audio_sent(audio)
 
     async def _commit_audio_buffer(self):
         """Commit the buffer, deferring while audio is still held back.
@@ -552,7 +534,6 @@ class UrunSTTService(OpenAIRealtimeSTTService):
             await super()._send_audio(chunk)
             if self._drain_step_failed:
                 return
-            self._ack_audio_sent(chunk)
             self._pending_audio.popleft()
             self._pending_audio_bytes -= len(chunk)
         self._pending_overflow = False

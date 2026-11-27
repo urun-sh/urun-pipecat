@@ -6,14 +6,9 @@ so the library owns the realtime session: the dial, the continuous audio
 including silence, the server's turn detection, and the teardown. The
 application code never opens a WebSocket.
 
-While the session runs, one concise line marks each milestone, so a quiet
-minute is diagnosable at a glance:
-
-- ``mic: streaming`` — capture is reaching the session (silence included).
-- ``mic: signal`` — the first non-silent mic audio.
-- ``agent: reply`` — the first frame of the agent's reply, about to play.
-- ``session: <N>s limit reached, ending`` — the bounded session's end.
-- ``error: ...`` — anything the pipeline reports, verbatim.
+While the session runs, one status line carries its state and the
+conversation renders beneath it as captions — see ``terminal_ui`` and the
+example's README. Piped output gets plain, once-per-state lines instead.
 """
 
 import argparse
@@ -28,17 +23,23 @@ if __package__:
     # resolve the bundled picker by package name, so a stray top-level
     # `microphone` module (e.g. in the working directory) cannot shadow it.
     from .microphone import SAMPLE_RATE, MicrophoneError, MicStream, select_microphone
+    from .terminal_ui import VoiceTerminal
 else:
     # Run as a plain script from the example directory: the script's own
     # directory supplies the sibling module.
     from microphone import SAMPLE_RATE, MicrophoneError, MicStream, select_microphone
+    from terminal_ui import VoiceTerminal
 from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
     CancelFrame,
     EndFrame,
     ErrorFrame,
     InputAudioRawFrame,
+    LLMFullResponseEndFrame,
     StartFrame,
-    TTSAudioRawFrame,
+    Frame,
+    TTSTextFrame,
 )
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.pipeline.pipeline import Pipeline
@@ -119,11 +120,17 @@ class MicInputTransport(BaseInputTransport):
     The picker captures mono PCM16 at the session's rate (``pw-record`` with
     a PipeWire source name on Linux, PortAudio elsewhere), so the audio
     reaches the session verbatim, silence included.
+
+    ``tap``, when given, is the caption session's feed: each captured chunk
+    is mirrored to it before the frame is pushed. The feed is synchronous
+    and non-blocking, so a caption lane that falls behind can never slow
+    the voice session's audio.
     """
 
-    def __init__(self, mic: MicStream, params: TransportParams):
+    def __init__(self, mic: MicStream, params: TransportParams, tap=None):
         super().__init__(params)
         self._mic = mic
+        self._tap = tap
         self._capture_task = None
 
     async def start(self, frame: StartFrame):
@@ -134,6 +141,8 @@ class MicInputTransport(BaseInputTransport):
     async def _capture(self):
         try:
             async for chunk in self._mic.chunks():
+                if self._tap is not None:
+                    self._tap.feed(chunk)
                 await self.push_audio_frame(
                     InputAudioRawFrame(chunk, self.sample_rate, 1)
                 )
@@ -164,9 +173,9 @@ class MicInputTransport(BaseInputTransport):
 class MicSpeakerTransport(BaseTransport):
     """Local transport: Sense cheese mic capture, Pipecat speaker playback."""
 
-    def __init__(self, mic: MicStream, speaker: FrameProcessor):
+    def __init__(self, mic: MicStream, speaker: FrameProcessor, tap=None):
         super().__init__()
-        self._input = MicInputTransport(mic, TRANSPORT_PARAMS)
+        self._input = MicInputTransport(mic, TRANSPORT_PARAMS, tap=tap)
         self._speaker = speaker
 
     def input(self) -> FrameProcessor:
@@ -176,22 +185,59 @@ class MicSpeakerTransport(BaseTransport):
         return self._speaker
 
 
-class SessionFeedback(BaseObserver):
-    """One concise console line per session milestone.
+class TerminalFeedback(BaseObserver):
+    """Feeds the terminal UI from the pipeline's frames, without injecting
+    a processor: capture reaching the session, the first non-silent mic
+    signal, the reply's playout start and end (the output transport's own
+    speaking events), the agent's transcript pieces and their completion,
+    and every error frame. A session that sits quiet after its start is
+    then diagnosable at a glance — capture but no signal means the source
+    is silent; signal but no reply means the endpoint heard nothing it
+    answered.
 
-    Observes the pipeline's frames without injecting a processor: the first
-    mic audio that reaches the session, the first non-silent mic signal, the
-    agent's first reply frame, and every error frame. A session that sits
-    quiet after its start is then diagnosable at a glance — capture but no
-    signal means the source is silent; signal but no reply means the
-    endpoint heard nothing it answered.
+    Speaking and its end come from the output transport's
+    ``BotStartedSpeakingFrame`` / ``BotStoppedSpeakingFrame``, not from
+    ``TTSAudioRawFrame`` / ``TTSStoppedFrame``: audio frames mark what the
+    service has *generated* — ``TTSStoppedFrame`` arrives while chunks are
+    still queued for playback — while the bot frames bracket what the
+    speaker actually *plays*, so the status returns to listening only when
+    the reply has audibly finished. Both frames travel the pipeline twice
+    (a downstream twin from the transport and an upstream twin); only the
+    first twin seen is handled — the observer dedupes by frame and sibling
+    id, which also covers pipecat versions that deliver every push of a
+    frame to the observer.
+
+    The transcript's commit is separate from the playback: it finalizes on
+    ``LLMFullResponseEndFrame`` — the response's text is complete there —
+    whenever that comes relative to the playout's end, and the playout's
+    end commits as a fallback (accumulated text, else "audio only") if the
+    transcript never finalized. Only ``TTSTextFrame`` carries the agent's
+    transcript here: the parent pushes an ``LLMTextFrame`` alongside every
+    transcript text frame, and consuming both would double every caption.
     """
 
-    def __init__(self):
+    def __init__(self, terminal: VoiceTerminal):
         super().__init__(observe_every_push=False)
+        self._terminal = terminal
         self._mic_streaming = False
         self._mic_signal = False
-        self._agent_replied = False
+        # Frame ids already acted on. The worker honors
+        # ``observe_every_push=False`` only from newer pipecats; older ones
+        # deliver every push of a frame — each hop of its journey — so the
+        # observer dedupes by id itself. A frame's downstream/upstream twins
+        # share ``broadcast_sibling_id``, so a speaking bracket counts once
+        # whichever twin is seen first. Bounded sessions keep this small.
+        self._handled: set[str] = set()
+
+    def _first_seen(self, frame: Frame) -> bool:
+        ids = {frame.id}
+        sibling = getattr(frame, "broadcast_sibling_id", None)
+        if sibling:
+            ids.add(sibling)
+        if ids & self._handled:
+            return False
+        self._handled |= ids
+        return True
 
     async def on_push_frame(self, data: FramePushed):
         frame = data.frame
@@ -199,18 +245,28 @@ class SessionFeedback(BaseObserver):
             isinstance(frame, InputAudioRawFrame)
             and data.direction == FrameDirection.DOWNSTREAM
         ):
-            pcm = memoryview(frame.audio).cast("h")
             if not self._mic_streaming:
                 self._mic_streaming = True
-                print("mic: streaming", flush=True)
-            if not self._mic_signal and max(map(abs, pcm), default=0) >= MIC_SIGNAL_PEAK:
-                self._mic_signal = True
-                print("mic: signal", flush=True)
-        elif isinstance(frame, TTSAudioRawFrame) and not self._agent_replied:
-            self._agent_replied = True
-            print("agent: reply", flush=True)
+                self._terminal.on_mic_streaming()
+            if not self._mic_signal:
+                pcm = memoryview(frame.audio).cast("h")
+                if max(map(abs, pcm), default=0) >= MIC_SIGNAL_PEAK:
+                    self._mic_signal = True
+                    self._terminal.on_mic_signal()
+        elif isinstance(frame, BotStartedSpeakingFrame):
+            if self._first_seen(frame):
+                self._terminal.on_agent_reply()
+        elif isinstance(frame, BotStoppedSpeakingFrame):
+            if self._first_seen(frame):
+                self._terminal.on_agent_playout_ended()
+        elif isinstance(frame, TTSTextFrame):
+            if self._first_seen(frame):
+                self._terminal.on_agent_text(frame.text)
+        elif isinstance(frame, LLMFullResponseEndFrame):
+            if self._first_seen(frame):
+                self._terminal.on_agent_transcript_final()
         elif isinstance(frame, ErrorFrame):
-            print(f"error: {frame.error}", flush=True)
+            self._terminal.error(frame.error)
 
 
 def build_pipeline(
@@ -219,18 +275,23 @@ def build_pipeline(
     *,
     api_key: str | None = None,
     base_url: str | None = None,
+    tap=None,
+    on_session_event=None,
 ) -> Pipeline:
     """The voice-agent pipeline: mic capture, the service, speaker playback.
 
     ``api_key`` and ``base_url`` default to the uRun key environment and the
     hosted voice-agent endpoint; the overrides exist so tests can target a
-    local fake of the endpoint.
+    local fake of the endpoint. ``tap`` mirrors captured chunks to the
+    caption session (``None`` with ``--no-captions``); ``on_session_event``
+    receives the voice session's queued/ready/failed status.
     """
-    transport = MicSpeakerTransport(mic, speaker)
+    transport = MicSpeakerTransport(mic, speaker, tap=tap)
     service = UrunRealtimeVoiceService(
         model="voice-agent",
         api_key=api_key,
         base_url=base_url or URUN_REALTIME_URL,
+        session_events=on_session_event,
     )
     return Pipeline([transport.input(), service, transport.output()])
 
@@ -241,27 +302,51 @@ async def run_session(
     *,
     api_key: str | None = None,
     base_url: str | None = None,
+    terminal: VoiceTerminal | None = None,
+    captions=None,
     session_seconds: float = SESSION_SECONDS,
 ):
     """Run one bounded session over the built pipeline until it ends.
 
     The same wiring ``main()`` uses, parameterized so tests can drive the
     real transport, the real service, and the bounded end with a synthetic
-    mic, a local endpoint, and an in-memory speaker.
+    mic, a local endpoint, and an in-memory speaker. ``terminal`` receives
+    the session's states and captions (one is created for stdout when not
+    given); ``captions``, when given, is the transcription
+    session's feed: started fire-and-forget, fed by the capture transport,
+    and stopped with a bounded teardown at the session's end.
     """
+    if terminal is None:
+        terminal = VoiceTerminal()
     worker = PipelineWorker(
-        build_pipeline(mic, speaker, api_key=api_key, base_url=base_url),
+        build_pipeline(
+            mic,
+            speaker,
+            api_key=api_key,
+            base_url=base_url,
+            tap=captions,
+            on_session_event=terminal.on_session_event,
+        ),
         params=PipelineParams(
             audio_in_sample_rate=SAMPLE_RATE, audio_out_sample_rate=SAMPLE_RATE
         ),
     )
-    worker.add_observer(SessionFeedback())
+    worker.add_observer(TerminalFeedback(terminal))
+    if captions is not None:
+        # Fire-and-forget: the caption session dials and configures on its
+        # own, so a slow or unresponsive STT endpoint never delays the
+        # voice session's readiness or its replies.
+        await captions.start()
     runner = WorkerRunner(handle_sigint=False)
     await runner.add_workers(worker)
 
+    ended: list[str] = []
+
     async def end_session():
         await asyncio.sleep(session_seconds)
-        print(f"session: {session_seconds:g}s limit reached, ending", flush=True)
+        reason = f"{session_seconds:g}s limit reached, ending"
+        ended.append(reason)
+        terminal.on_session_ended(reason)
         await worker.queue_frame(EndFrame())
 
     bounded = asyncio.create_task(end_session())
@@ -269,13 +354,55 @@ async def run_session(
         await runner.run()
     finally:
         bounded.cancel()
+        if captions is not None:
+            await captions.stop()
+        if not ended:
+            # A capture failure or dropped session can end the pipeline
+            # before the timer: close the status out rather than leave it
+            # live.
+            terminal.on_session_ended("ended")
+
+
+def _drop_caption_lane_logs(record) -> bool:
+    """Quiet-mode sink filter: keep voice diagnostics, drop the caption
+    lane's STT chatter.
+
+    Every record the caption lane's transcription session and its
+    pipeline worker emit names STT — its service, its refusals, its
+    retries, its drains — and the lane reports what a user needs through
+    the terminal's own caption notice instead. A repeating reconnect
+    failure would otherwise interleave with the redraw and garble the
+    live region. The voice session's records never mention STT, so its
+    errors keep printing here.
+    """
+    return "STT" not in record["message"]
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", help="Skip picker with a PipeWire node name or portable device")
     parser.add_argument("--check-mic", action="store_true", help="Test capture without inference")
+    parser.add_argument(
+        "--no-captions",
+        action="store_true",
+        help="Voice only: skip the caption session entirely (latency baseline)",
+    )
+    parser.add_argument(
+        "--debug", action="store_true", help="Show Pipecat and session logs (quiet by default)"
+    )
     args = parser.parse_args()
+    if not args.debug:
+        # Quiet by default: the terminal carries the session's state, and
+        # Pipecat's per-frame logging would garble the live status line.
+        # The caption lane's own STT diagnostics (dial retries, refusals,
+        # drains) would do the same, and the lane reports what matters
+        # through the terminal itself; the voice session's records never
+        # mention STT, so they keep reaching the console. --debug restores
+        # the full log stream, caption lane included.
+        from loguru import logger
+
+        logger.remove()
+        logger.add(sys.stderr, level="WARNING", filter=_drop_caption_lane_logs)
     device = args.device or (select_microphone() if sys.stdin.isatty() else "auto")
     print(f"Microphone source: {device}")
     mic = MicStream(device)
@@ -306,7 +433,22 @@ def main():
                 speaker = LocalAudioTransport(
                     LocalAudioTransportParams(audio_out_enabled=True)
                 )
-            await run_session(mic, speaker.output())
+            terminal = VoiceTerminal()
+            captions = None
+            if not args.no_captions:
+                # The caption session is a second inference session; the
+                # voice-only baseline constructs none of it — no service,
+                # no dial, no audio fan-out.
+                if __package__:
+                    from .captions import build_captions
+                else:
+                    from captions import build_captions
+
+                captions = build_captions(
+                    on_event=terminal.on_user_caption,
+                    on_error=terminal.on_caption_error,
+                )
+            await run_session(mic, speaker.output(), terminal=terminal, captions=captions)
         finally:
             await mic.stop()
 

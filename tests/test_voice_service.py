@@ -105,6 +105,17 @@ class FakeUrunVoiceServer:
     - A typed error event before the turn when ``pending_error`` is set.
     - The connection closes after the turn when ``close_after_turn`` is set,
       like a session the server ended.
+    - ``turns``, when set, scripts several turns instead of the single
+      default one: a turn is emitted on the first loud append, and again
+      when a loud append follows ``turn_gap`` or more silent appends since
+      the previous turn ended — the server-VAD cadence a two-turn session
+      has. Every chunk a turn sends is listed in ``turns[i]["chunks"]``
+      (sent verbatim, each as its own ``output_audio.delta``) so a test can
+      give every chunk unique content and prove it is played exactly once;
+      ``turns[i]["done_delay"]`` holds ``response.done`` back after the
+      audio. ``response_creates`` and ``turns_emitted`` count what the
+      client asked for and what the server generated, so a test can prove
+      no unsolicited extra generation happened.
     """
 
     def __init__(self, *, model: str, api_key: str) -> None:
@@ -119,9 +130,14 @@ class FakeUrunVoiceServer:
         self.close_after_turn = False
         self.transcript_mode = "deltas"
         self.admission: dict | None = None
+        self.turns: list[dict] | None = None
+        self.turn_gap = 3
+        self.turns_emitted = 0
+        self.response_creates = 0
         self.closed = False
         self._server = None
-        self._connections: list = []
+        self._connections = []
+        self._silent_streak = 0
 
     async def start(self) -> "FakeUrunVoiceServer":
         self._server = await websocket_serve(
@@ -190,15 +206,37 @@ class FakeUrunVoiceServer:
                             )
                         )
                 elif kind == "input_audio_buffer.append":
-                    self.appended_audio.append(base64.b64decode(event["audio"]))
-                    await self._emit_turn(websocket)
+                    audio = base64.b64decode(event["audio"])
+                    self.appended_audio.append(audio)
+                    await self._emit_turn(websocket, audio)
+                elif kind == "response.create":
+                    # The client asked for a generation itself. The example
+                    # never does during a turn; a test asserts that.
+                    self.response_creates += 1
         finally:
             # The handler ends only when the client disconnects or the
             # server closed the socket itself.
             self.closed = True
 
-    async def _emit_turn(self, websocket) -> None:
+    async def _emit_turn(self, websocket, audio: bytes | None = None) -> None:
         """Emit one scripted agent turn: server VAD, audio, transcript, done."""
+        if self.turns is not None:
+            # Scripted multi-turn cadence: a turn fires on the first loud
+            # append, and again once a loud append follows enough silence
+            # after the previous turn. Silence never triggers a turn.
+            loud = any(sample != 0 for sample in memoryview(audio).cast("h"))
+            if not loud:
+                self._silent_streak += 1
+                return
+            if self.turns_emitted > 0 and self._silent_streak < self.turn_gap:
+                return
+            self._silent_streak = 0
+            if self.turns_emitted >= len(self.turns):
+                return
+            spec = self.turns[self.turns_emitted]
+            self.turns_emitted += 1
+            await self._emit_scripted_turn(websocket, spec)
+            return
         if self.inject_unknown:
             # The capacity-admission event Pipecat has no model for.
             await websocket.send(json.dumps({"type": "session.queued", "event_id": "srv_queued"}))
@@ -310,6 +348,104 @@ class FakeUrunVoiceServer:
         )
         if self.close_after_turn:
             await websocket.close()
+
+    async def _emit_scripted_turn(self, websocket, spec: dict) -> None:
+        """Emit one turn from a ``turns`` spec: unique chunks, timed done.
+
+        ``spec``: ``chunks`` (list of bytes, each sent as its own
+        ``output_audio.delta``, in order), ``chunk_delay`` seconds between
+        deltas (default 0), ``done_delay`` seconds to hold
+        ``response.done`` after the last delta (default 0), ``transcript``
+        (str, streamed as transcript deltas; ``None`` sends no transcript
+        events — the audio-only shape).
+        """
+        item_id = f"item{self.turns_emitted}"
+        response_id = f"resp{self.turns_emitted}"
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "input_audio_buffer.speech_started",
+                    "event_id": f"srv_speech_started_{item_id}",
+                    "audio_start_ms": 0,
+                    "item_id": item_id,
+                }
+            )
+        )
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "input_audio_buffer.speech_stopped",
+                    "event_id": f"srv_speech_stopped_{item_id}",
+                    "audio_end_ms": 200,
+                    "item_id": item_id,
+                }
+            )
+        )
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "response.created",
+                    "event_id": f"srv_response_created_{item_id}",
+                    "response": {"id": response_id},
+                }
+            )
+        )
+        audio_type = "response.audio.delta" if self.legacy_alias else "response.output_audio.delta"
+        for index, chunk in enumerate(spec.get("chunks", [])):
+            if index and spec.get("chunk_delay"):
+                await asyncio.sleep(spec["chunk_delay"])
+            await websocket.send(
+                json.dumps(
+                    {
+                        "type": audio_type,
+                        "event_id": f"srv_audio_delta_{item_id}_{index}",
+                        "response_id": response_id,
+                        "item_id": item_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "delta": base64.b64encode(chunk).decode(),
+                    }
+                )
+            )
+        transcript = spec.get("transcript")
+        if transcript:
+            await websocket.send(
+                json.dumps(
+                    {
+                        "type": "response.output_audio_transcript.delta",
+                        "event_id": f"srv_transcript_delta_{item_id}",
+                        "response_id": response_id,
+                        "item_id": item_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "delta": transcript,
+                    }
+                )
+            )
+        if spec.get("done_delay"):
+            await asyncio.sleep(spec["done_delay"])
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "response.done",
+                    "event_id": f"srv_response_done_{item_id}",
+                    "response": {
+                        "id": response_id,
+                        "object": "realtime.response",
+                        "status": "completed",
+                        "status_details": None,
+                        "output": [],
+                        "usage": {
+                            "input_tokens": 12,
+                            "output_tokens": 7,
+                            "total_tokens": 19,
+                            "input_token_details": {},
+                            "output_token_details": {},
+                        },
+                    },
+                }
+            )
+        )
 
     async def _refuse_update(self, websocket, param: str, message: str) -> None:
         error = {

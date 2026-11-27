@@ -1031,11 +1031,16 @@ class FakeUrunRealtimeServer:
     - With ``stall_session_updated`` set, the update is accepted but
       never acknowledged — a session that never configures — so the
       client's held-back speech meets the input-end drain window.
+    - With ``refuse_with`` set to an HTTP status, even a valid key and
+      model are refused with that status — the payment/quota refusal a
+      hosted endpoint answers with 402 — while the attempt still counts
+      in ``upgrades``.
     """
 
-    def __init__(self, *, model: str, api_key: str) -> None:
+    def __init__(self, *, model: str, api_key: str, refuse_with: int | None = None) -> None:
         self.model = model
         self.api_key = api_key
+        self.refuse_with = refuse_with
         self.upgrades: list[dict] = []
         self.session_updates: list[dict] = []
         self.appended_audio: list[bytes] = []
@@ -1076,6 +1081,8 @@ class FakeUrunRealtimeServer:
             return Response(401, "Unauthorized", Headers(), b"{}")
         if query.get("intent") != "transcription" or query.get("model") != self.model:
             return Response(404, "Not Found", Headers(), b"{}")
+        if self.refuse_with is not None:
+            return Response(self.refuse_with, "Refused", Headers(), b"{}")
         return None
 
     async def _session(self, websocket) -> None:

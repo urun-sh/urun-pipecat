@@ -92,6 +92,42 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   check) or `python -m urun_pipecat.examples.mic` (a session). The wheel
   maps `examples/voice-agent-mic` into `urun_pipecat.examples.voice_agent_mic`
   at build time, so the example's source stays in one place.
+- The microphone example renders its session in the terminal: one status
+  line replaced in place — connecting, queued (with the endpoint's
+  admission reason), ready only once the backend session *and* the mic
+  stream are both up, listening, replying, ended — over a scrolling
+  transcript. User captions are on by default: interim text shows as a
+  grey line replaced in place, then commits as the turn finalizes, via a
+  second realtime transcription session fed from the same capture
+  (`--no-captions` skips that session entirely — no STT service is
+  constructed, no second connection dialed — as the voice-only baseline;
+  the voice session, its transcript, and playback are unaffected). The
+  agent's transcript shows whenever the endpoint sends one, streamed or
+  as one final block, and a reply with no transcript displays as
+  "audio only" rather than a fabricated one. The status tracks the
+  speaker, not the network: "Agent replying" is driven by the output
+  transport's playout events, so it starts when audio is actually played
+  and ends only when the reply has finished playing — not when generation
+  ends — and a turn's line commits once, whether the transcript finalizes
+  before or after the playout ends. On a terminal every line the
+  UI draws is truncated to the terminal's width, so the redraw stays exact
+  on any window size. If the transcription endpoint refuses the session
+  (HTTP 401/402), captions disable on the first refusal with one short
+  notice and the voice session continues — no retries, no held-back audio.
+  When stdout is not a terminal the same states render as plain readable
+  lines, and logs stay quiet by default: the caption lane's STT
+  diagnostics no longer interleave with the redraw while the voice
+  session's diagnostics still reach the console (`--debug` restores the
+  full stream).
+- `UrunRealtimeVoiceService` gains a `session_events` callback
+  (`(state, reason)`, states `queued` / `ready` / `failed`) so callers
+  see the endpoint's admission lifecycle instead of inferring it from
+  frames, and bridges the endpoint's final-block transcript delivery:
+  when a reply carries `response.output_audio_transcript.done` with no
+  preceding deltas — the shape production traces showed — the adapter
+  synthesizes the delta event the parent's TTS text path expects, in
+  order, so the transcript reaches the pipeline once whether the
+  endpoint streams deltas, sends only the final block, or both.
 - `urun_pipecat.examples.foundational`: a single-file Daily voice pipeline
   (Silero VAD, uRun LLM, `UrunSTTService`, and `UrunTTSService`), with the
   chat/speech base URL, the realtime base URL, and every model selectable

@@ -56,6 +56,12 @@ end races the connection teardown and may not be observed without an
 error, so a pipeline that must observe every final should end input
 on a VAD-stop boundary.
 
+The service also exposes `consumed_audio_seconds`: the audio it has
+actually handed to the endpoint, counting sends that completed — the
+input task's direct sends and the held-back audio the configuration
+drain delivers. A feeder can subtract it from what it pushed to know
+how much of its audio is still queued and bound that backlog.
+
 ```python
 from urun_pipecat import UrunSTTService
 
@@ -115,7 +121,7 @@ Optional extras:
 | --- | --- | --- |
 | *(none)* | the package alone | using the services in your own pipeline |
 | `[example]` | the `daily` and `silero` Pipecat extras the shipped examples need | running `urun_pipecat.examples.*` |
-| `[mic]` | PyAudio and sounddevice on top of the core package | the voice-agent microphone example (`python -m urun_pipecat.examples.mic`) |
+| `[mic]` | PyAudio, sounddevice on non-Linux, and the Silero VAD runtime (ONNX) on top of the core package | the voice-agent microphone example (`python -m urun_pipecat.examples.mic`) — a terminal transcript UI with user captions on by default (`--no-captions` runs voice-only) |
 | `[dev]` | pytest and the test doubles | working on the package itself |
 
 ## Quickstart
@@ -356,6 +362,7 @@ python -m urun_pipecat.examples.recorded input-24k.wav
 pip install "urun-pipecat[mic]"
 python -m urun_pipecat.examples.mic --check-mic   # keyless two-second capture check
 python -m urun_pipecat.examples.mic               # a 60-second voice session
+python -m urun_pipecat.examples.mic --no-captions # the same, voice-only (no caption session)
 ```
 
 ## Models

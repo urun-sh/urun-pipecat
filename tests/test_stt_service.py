@@ -58,6 +58,21 @@ PARENT_URI = f"{URUN_REALTIME_URL}?intent=transcription"
 """The URI the parent's ``_connect_websocket`` builds from ``_base_url``."""
 
 
+class RecordingSocket:
+    """A websocket that records each message the server would receive.
+
+    The capture seam for wire-shape assertions: the service's
+    ``_ws_send`` owns the send, so what reaches the socket is what
+    left the service, post-strip, serialized.
+    """
+
+    def __init__(self):
+        self.sent: list[dict] = []
+
+    async def send(self, data):
+        self.sent.append(json.loads(data))
+
+
 async def _await_flush_hook(
     hook_started: asyncio.Event, flush: "asyncio.Task", hook: str
 ) -> None:
@@ -119,18 +134,15 @@ async def _connect_via_override(
 async def _session_update_audio_input(service: UrunSTTService, monkeypatch) -> dict:
     """Trigger ``session.created`` and return the session.update's audio.input.
 
-    Captures at the parent class level so the full send chain — including
-    the service's ``_ws_send`` override — runs before the message is
-    recorded: what this helper returns is what the server would see.
+    Captures at the socket so the full send chain — including the
+    service's ``_ws_send`` override, which owns the send — runs before
+    the message is recorded: what this helper returns is what the
+    server would see.
     """
-    sent: list[dict] = []
-
-    async def capture_wire_send(self, message):
-        sent.append(message)
-
-    monkeypatch.setattr(OpenAIRealtimeSTTService, "_ws_send", capture_wire_send)
+    socket = RecordingSocket()
+    monkeypatch.setattr(service, "_websocket", socket)
     await service._handle_session_created({"type": "session.created"})
-    (message,) = sent
+    (message,) = socket.sent
     return message["session"]["audio"]["input"]
 
 
@@ -299,20 +311,19 @@ class TestWebsocketUrl:
 
 class TestRuntimeModelChange:
     @staticmethod
-    def _fake_active_session(service: UrunSTTService, monkeypatch) -> tuple[list, list]:
+    def _fake_active_session(service: UrunSTTService, monkeypatch) -> list:
         """Pretend the service is connected with a ready, model-bound session.
 
-        Captures what ``_ws_send`` puts on the open socket and records the
-        ``_disconnect``/``_connect`` sequence, returning both lists.
+        Captures what the socket receives — the ``_ws_send`` chain runs
+        in full, and the messages arrive as the server would see them —
+        and records the ``_disconnect``/``_connect`` sequence, returning
+        both lists.
         """
-        service._websocket = object()
+        socket = RecordingSocket()
+        service._websocket = socket
         service._session_ready = True
 
-        sent: list[dict] = []
         reconnects: list[str] = []
-
-        async def capture_ws_send(message):
-            sent.append(message)
 
         async def fake_disconnect():
             reconnects.append("disconnect")
@@ -320,10 +331,9 @@ class TestRuntimeModelChange:
         async def fake_connect():
             reconnects.append("connect")
 
-        monkeypatch.setattr(service, "_ws_send", capture_ws_send)
         monkeypatch.setattr(service, "_disconnect", fake_disconnect)
         monkeypatch.setattr(service, "_connect", fake_connect)
-        return sent, reconnects
+        return socket.sent, reconnects
 
     async def test_model_change_reconnects_and_skips_session_update(self, monkeypatch):
         service = UrunSTTService(api_key="urun_sk_x")
@@ -376,22 +386,19 @@ class TestRuntimeModelChange:
 class TestSessionUpdate:
     """The over-the-wire session configuration, after the model strip.
 
-    The capture patches the parent class so the service's ``_ws_send``
-    override runs first: these assert what the server would receive.
+    The capture sits on the socket, so the service's ``_ws_send``
+    chain — strip included — runs in full: these assert what the server
+    would receive.
     """
 
     async def test_session_update_matches_transcription_session(self, monkeypatch):
         service = UrunSTTService(api_key="urun_sk_x")
 
-        sent: list[dict] = []
-
-        async def capture_wire_send(self, message):
-            sent.append(message)
-
-        monkeypatch.setattr(OpenAIRealtimeSTTService, "_ws_send", capture_wire_send)
+        socket = RecordingSocket()
+        monkeypatch.setattr(service, "_websocket", socket)
         await service._handle_session_created({"type": "session.created"})
 
-        (message,) = sent
+        (message,) = socket.sent
         assert message["type"] == "session.update"
         assert message["session"]["type"] == "transcription"
         audio_input = message["session"]["audio"]["input"]
@@ -408,12 +415,8 @@ class TestSessionUpdate:
         # same field under another name, and both must leave the wire.
         monkeypatch.setenv("URUN_API_KEY", "urun_sk_update")
         service = UrunSTTService()
-        sent: list[dict] = []
-
-        async def capture_wire_send(self, message):
-            sent.append(message)
-
-        monkeypatch.setattr(OpenAIRealtimeSTTService, "_ws_send", capture_wire_send)
+        socket = RecordingSocket()
+        monkeypatch.setattr(service, "_websocket", socket)
         await service._ws_send(
             {
                 "type": "session.update",
@@ -423,7 +426,7 @@ class TestSessionUpdate:
             }
         )
 
-        (message,) = sent
+        (message,) = socket.sent
         flat = message["session"]["input_audio_transcription"]
         assert "model" not in flat
         assert flat["language"] == "en"
@@ -713,6 +716,75 @@ class TestPreReadyAudioGate:
         sent_types = {json.loads(message)["type"] for message in alive.sent}
         assert sent_types == {"input_audio_buffer.append", "input_audio_buffer.commit"}
 
+    async def test_a_failed_direct_send_is_not_counted_as_sent(self, monkeypatch):
+        # A failed websocket send is reported through ``push_error`` and
+        # returns without raising on both supported Pipecat versions. A
+        # direct send — the input task's own path, once the session is
+        # configured — must not count that audio as sent: the endpoint
+        # never took it, so a feeder comparing against
+        # ``consumed_audio_seconds`` would see a backlog that is not
+        # there and never hold itself back.
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_gate")
+        service = UrunSTTService()
+        # The parent's real send chain runs below; a live pipeline would
+        # set the rate from the transport's audio-in rate.
+        service._sample_rate = 24_000
+        service._session_ready = True
+
+        pushed: list[str] = []
+
+        async def record_push_error(self, error_msg, **kwargs):
+            pushed.append(error_msg)
+
+        monkeypatch.setattr(FrameProcessor, "push_error", record_push_error)
+
+        class DeadSocket:
+            async def send(self, data):
+                raise ConnectionResetError("socket closed")
+
+        monkeypatch.setattr(service, "_websocket", DeadSocket())
+        await service._send_audio(b"aa")
+        assert pushed, "the parent reported the transport failure through push_error"
+        assert service.consumed_audio_seconds == 0.0
+
+        class AliveSocket:
+            def __init__(self):
+                self.sent: list[bytes] = []
+
+            async def send(self, data):
+                self.sent.append(data)
+
+        monkeypatch.setattr(service, "_websocket", AliveSocket())
+        await service._send_audio(b"bb")
+        # The delivered send counts: two bytes of mono s16le at the
+        # send rate.
+        assert service.consumed_audio_seconds == pytest.approx(2 / (24_000 * 2))
+
+    async def test_a_send_in_the_disconnect_window_is_not_counted_as_sent(self, monkeypatch):
+        # The parent's send returns without raising — and without
+        # reporting anything — when teardown has started or the socket
+        # is already gone: no send happens and no error is reported.
+        # The wrapper owns the send, so it sees that silence for what
+        # it is: the audio never left, and counting it would leave a
+        # feeder watching a backlog that can never resolve.
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_gate")
+        service = UrunSTTService()
+        service._sample_rate = 24_000
+        service._session_ready = True
+
+        socket = RecordingSocket()
+        monkeypatch.setattr(service, "_websocket", socket)
+        service._disconnecting = True
+        await service._send_audio(b"aa")
+        assert socket.sent == []
+        assert service.consumed_audio_seconds == 0.0
+
+        # The same silence when the socket is simply gone.
+        service._disconnecting = False
+        monkeypatch.setattr(service, "_websocket", None)
+        await service._send_audio(b"bb")
+        assert service.consumed_audio_seconds == 0.0
+
     async def test_concurrent_cap_error_cannot_fail_a_delivered_step(self, monkeypatch):
         # While the drain awaits a step's send, the frame task can trip
         # the held-back cap — the pipeline is still pumping frames — and
@@ -844,6 +916,66 @@ class TestPreReadyAudioGate:
             if json.loads(message)["type"] == "input_audio_buffer.append"
         ]
         assert len(appends) == 2
+
+    async def test_a_concurrent_send_cannot_clear_a_drain_step_failure(self, monkeypatch):
+        # The drain judges a step by signals no other task can reset:
+        # the step's own send outcome and a monotonic error count. The
+        # regression this pins: the drain's failure used to be a shared
+        # boolean that every send cleared before its attempt, so a send
+        # completing while the failed step's error was still being
+        # reported through the awaited ``push_error`` cleared it between
+        # the failure and the drain's check — and the drain popped the
+        # rejected entry as delivered, losing the speech and
+        # acknowledging bytes the endpoint never took.
+        monkeypatch.setenv("URUN_API_KEY", "urun_sk_gate")
+        service = UrunSTTService()
+        service._sample_rate = 24_000
+        service._session_ready = False
+
+        pushed: list[str] = []
+        concurrent: list[str] = []
+
+        class LiveSocket:
+            async def send(self, data):
+                concurrent.append(data)
+
+        async def record_push_error(self, error_msg, **kwargs):
+            if kwargs.get("exception") is not None:
+                # A send on another task completes while this error is
+                # still being reported: exactly the interleaving that
+                # used to clear the shared flag before the drain could
+                # read it. It rides a live connection — the other task
+                # had a working socket when it started.
+                monkeypatch.setattr(service, "_websocket", LiveSocket())
+                await service._ws_send(
+                    {
+                        "type": "input_audio_buffer.append",
+                        "audio": base64.b64encode(b"zz").decode(),
+                    }
+                )
+            pushed.append(error_msg)
+
+        monkeypatch.setattr(FrameProcessor, "push_error", record_push_error)
+
+        class DeadSocket:
+            async def send(self, data):
+                raise ConnectionResetError("socket closed")
+
+        monkeypatch.setattr(service, "_websocket", DeadSocket())
+
+        await service._send_audio(b"aa")
+        await service._commit_audio_buffer()
+        await service._handle_session_updated({"type": "session.updated"})
+
+        # The failed entry stayed queued for the reconnect's drain, and
+        # the only acknowledged bytes are the concurrent send's — the
+        # rejected append was neither popped nor counted.
+        assert concurrent, "the concurrent send ran inside the error report"
+        assert list(service._pending_audio) == [b"aa", None]
+        assert service._pending_audio_bytes == 2
+        assert service._uncommitted_audio
+        assert pushed
+        assert service.consumed_audio_seconds == pytest.approx(2 / (24_000 * 2))
 
 
 class TestInputEndDrain:
@@ -1031,11 +1163,16 @@ class FakeUrunRealtimeServer:
     - With ``stall_session_updated`` set, the update is accepted but
       never acknowledged — a session that never configures — so the
       client's held-back speech meets the input-end drain window.
+    - With ``refuse_with`` set to an HTTP status, even a valid key and
+      model are refused with that status — the payment/quota refusal a
+      hosted endpoint answers with 402 — while the attempt still counts
+      in ``upgrades``.
     """
 
-    def __init__(self, *, model: str, api_key: str) -> None:
+    def __init__(self, *, model: str, api_key: str, refuse_with: int | None = None) -> None:
         self.model = model
         self.api_key = api_key
+        self.refuse_with = refuse_with
         self.upgrades: list[dict] = []
         self.session_updates: list[dict] = []
         self.appended_audio: list[bytes] = []
@@ -1076,6 +1213,8 @@ class FakeUrunRealtimeServer:
             return Response(401, "Unauthorized", Headers(), b"{}")
         if query.get("intent") != "transcription" or query.get("model") != self.model:
             return Response(404, "Not Found", Headers(), b"{}")
+        if self.refuse_with is not None:
+            return Response(self.refuse_with, "Refused", Headers(), b"{}")
         return None
 
     async def _session(self, websocket) -> None:

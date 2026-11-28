@@ -105,6 +105,17 @@ class FakeUrunVoiceServer:
     - A typed error event before the turn when ``pending_error`` is set.
     - The connection closes after the turn when ``close_after_turn`` is set,
       like a session the server ended.
+    - ``turns``, when set, scripts several turns instead of the single
+      default one: a turn is emitted on the first loud append, and again
+      when a loud append follows ``turn_gap`` or more silent appends since
+      the previous turn ended — the server-VAD cadence a two-turn session
+      has. Every chunk a turn sends is listed in ``turns[i]["chunks"]``
+      (sent verbatim, each as its own ``output_audio.delta``) so a test can
+      give every chunk unique content and prove it is played exactly once;
+      ``turns[i]["done_delay"]`` holds ``response.done`` back after the
+      audio. ``response_creates`` and ``turns_emitted`` count what the
+      client asked for and what the server generated, so a test can prove
+      no unsolicited extra generation happened.
     """
 
     def __init__(self, *, model: str, api_key: str) -> None:
@@ -117,9 +128,16 @@ class FakeUrunVoiceServer:
         self.inject_unknown = False
         self.pending_error: dict | None = None
         self.close_after_turn = False
+        self.transcript_mode = "deltas"
+        self.admission: dict | None = None
+        self.turns: list[dict] | None = None
+        self.turn_gap = 3
+        self.turns_emitted = 0
+        self.response_creates = 0
         self.closed = False
         self._server = None
-        self._connections: list = []
+        self._connections = []
+        self._silent_streak = 0
 
     async def start(self) -> "FakeUrunVoiceServer":
         self._server = await websocket_serve(
@@ -151,6 +169,10 @@ class FakeUrunVoiceServer:
     async def _session(self, websocket) -> None:
         self._connections.append(websocket)
         try:
+            if self.admission is not None:
+                # A dial the endpoint holds in its capacity queue: the
+                # admission status is the only traffic until a seat opens.
+                await websocket.send(json.dumps(self.admission))
             await websocket.send(
                 json.dumps(
                     {
@@ -184,15 +206,37 @@ class FakeUrunVoiceServer:
                             )
                         )
                 elif kind == "input_audio_buffer.append":
-                    self.appended_audio.append(base64.b64decode(event["audio"]))
-                    await self._emit_turn(websocket)
+                    audio = base64.b64decode(event["audio"])
+                    self.appended_audio.append(audio)
+                    await self._emit_turn(websocket, audio)
+                elif kind == "response.create":
+                    # The client asked for a generation itself. The example
+                    # never does during a turn; a test asserts that.
+                    self.response_creates += 1
         finally:
             # The handler ends only when the client disconnects or the
             # server closed the socket itself.
             self.closed = True
 
-    async def _emit_turn(self, websocket) -> None:
+    async def _emit_turn(self, websocket, audio: bytes | None = None) -> None:
         """Emit one scripted agent turn: server VAD, audio, transcript, done."""
+        if self.turns is not None:
+            # Scripted multi-turn cadence: a turn fires on the first loud
+            # append, and again once a loud append follows enough silence
+            # after the previous turn. Silence never triggers a turn.
+            loud = any(sample != 0 for sample in memoryview(audio).cast("h"))
+            if not loud:
+                self._silent_streak += 1
+                return
+            if self.turns_emitted > 0 and self._silent_streak < self.turn_gap:
+                return
+            self._silent_streak = 0
+            if self.turns_emitted >= len(self.turns):
+                return
+            spec = self.turns[self.turns_emitted]
+            self.turns_emitted += 1
+            await self._emit_scripted_turn(websocket, spec)
+            return
         if self.inject_unknown:
             # The capacity-admission event Pipecat has no model for.
             await websocket.send(json.dumps({"type": "session.queued", "event_id": "srv_queued"}))
@@ -245,17 +289,38 @@ class FakeUrunVoiceServer:
                 }
             )
         )
-        for index, delta in enumerate(TURN_TEXT_DELTAS):
+        # The transcript's wire shape: streamed deltas (the common case),
+        # a done-only transcript carrying the whole text at once (what
+        # production traces show), deltas followed by a done that repeats
+        # them (which must never double the text), or a done with nothing
+        # in it (the audio-only case). uRun has been seen sending each.
+        mode = self.transcript_mode
+        if mode in ("deltas", "delta_plus_done"):
+            for index, delta in enumerate(TURN_TEXT_DELTAS):
+                await websocket.send(
+                    json.dumps(
+                        {
+                            "type": "response.output_audio_transcript.delta",
+                            "event_id": f"srv_transcript_delta_{index}",
+                            "response_id": response_id,
+                            "item_id": item_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "delta": delta,
+                        }
+                    )
+                )
+        if mode in ("done_only", "delta_plus_done", "done_empty"):
             await websocket.send(
                 json.dumps(
                     {
-                        "type": "response.output_audio_transcript.delta",
-                        "event_id": f"srv_transcript_delta_{index}",
+                        "type": "response.output_audio_transcript.done",
+                        "event_id": "srv_transcript_done",
                         "response_id": response_id,
                         "item_id": item_id,
                         "output_index": 0,
                         "content_index": 0,
-                        "delta": delta,
+                        "transcript": "" if mode == "done_empty" else TURN_TEXT,
                     }
                 )
             )
@@ -283,6 +348,104 @@ class FakeUrunVoiceServer:
         )
         if self.close_after_turn:
             await websocket.close()
+
+    async def _emit_scripted_turn(self, websocket, spec: dict) -> None:
+        """Emit one turn from a ``turns`` spec: unique chunks, timed done.
+
+        ``spec``: ``chunks`` (list of bytes, each sent as its own
+        ``output_audio.delta``, in order), ``chunk_delay`` seconds between
+        deltas (default 0), ``done_delay`` seconds to hold
+        ``response.done`` after the last delta (default 0), ``transcript``
+        (str, streamed as transcript deltas; ``None`` sends no transcript
+        events — the audio-only shape).
+        """
+        item_id = f"item{self.turns_emitted}"
+        response_id = f"resp{self.turns_emitted}"
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "input_audio_buffer.speech_started",
+                    "event_id": f"srv_speech_started_{item_id}",
+                    "audio_start_ms": 0,
+                    "item_id": item_id,
+                }
+            )
+        )
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "input_audio_buffer.speech_stopped",
+                    "event_id": f"srv_speech_stopped_{item_id}",
+                    "audio_end_ms": 200,
+                    "item_id": item_id,
+                }
+            )
+        )
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "response.created",
+                    "event_id": f"srv_response_created_{item_id}",
+                    "response": {"id": response_id},
+                }
+            )
+        )
+        audio_type = "response.audio.delta" if self.legacy_alias else "response.output_audio.delta"
+        for index, chunk in enumerate(spec.get("chunks", [])):
+            if index and spec.get("chunk_delay"):
+                await asyncio.sleep(spec["chunk_delay"])
+            await websocket.send(
+                json.dumps(
+                    {
+                        "type": audio_type,
+                        "event_id": f"srv_audio_delta_{item_id}_{index}",
+                        "response_id": response_id,
+                        "item_id": item_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "delta": base64.b64encode(chunk).decode(),
+                    }
+                )
+            )
+        transcript = spec.get("transcript")
+        if transcript:
+            await websocket.send(
+                json.dumps(
+                    {
+                        "type": "response.output_audio_transcript.delta",
+                        "event_id": f"srv_transcript_delta_{item_id}",
+                        "response_id": response_id,
+                        "item_id": item_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "delta": transcript,
+                    }
+                )
+            )
+        if spec.get("done_delay"):
+            await asyncio.sleep(spec["done_delay"])
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "response.done",
+                    "event_id": f"srv_response_done_{item_id}",
+                    "response": {
+                        "id": response_id,
+                        "object": "realtime.response",
+                        "status": "completed",
+                        "status_details": None,
+                        "output": [],
+                        "usage": {
+                            "input_tokens": 12,
+                            "output_tokens": 7,
+                            "total_tokens": 19,
+                            "input_token_details": {},
+                            "output_token_details": {},
+                        },
+                    },
+                }
+            )
+        )
 
     async def _refuse_update(self, websocket, param: str, message: str) -> None:
         error = {
@@ -401,6 +564,115 @@ class TestAdapter:
 
     def test_unmodeled_event_is_dropped(self):
         assert self._adapt({"type": "session.queued", "event_id": "e"}) is None
+
+    # -- done-only transcripts ----------------------------------------------
+    #
+    # uRun's endpoint sends an item's transcript as
+    # ``response.output_audio_transcript.done`` only, and the parent
+    # dispatches only the ``.delta`` event, so a done without deltas is
+    # rewritten into one; deltas keep their done untouched.
+
+    def _adapter(self):
+        return _ServerEventAdapter(None)
+
+    def _done(self, transcript: str, item: str = "item1") -> dict:
+        return {
+            "type": "response.output_audio_transcript.done",
+            "event_id": "srv_done",
+            "response_id": "resp1",
+            "item_id": item,
+            "output_index": 0,
+            "content_index": 0,
+            "transcript": transcript,
+        }
+
+    async def test_done_only_transcript_becomes_one_delta_then_the_done(self):
+        adapter = self._adapter()
+        delta = json.loads(adapter._adapt(json.dumps(self._done(TURN_TEXT))))
+        assert delta["type"] == "response.output_audio_transcript.delta"
+        assert delta["item_id"] == "item1"
+        assert delta["delta"] == TURN_TEXT
+        from pipecat.services.openai.realtime import events
+
+        events.parse_server_event(json.dumps(delta))
+        # The original done follows it, in order, out of the queue — the
+        # parent still needs the done for the turn-end frames.
+        done = json.loads(await adapter.__anext__())
+        assert done["type"] == "response.output_audio_transcript.done"
+        assert done["transcript"] == TURN_TEXT
+
+    def test_delta_then_done_never_doubles_the_text(self):
+        adapter = self._adapter()
+        streamed = {
+            "type": "response.output_audio_transcript.delta",
+            "event_id": "srv_delta",
+            "response_id": "resp1",
+            "item_id": "item1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": TURN_TEXT,
+        }
+        adapter._adapt(json.dumps(streamed))
+        done = json.loads(adapter._adapt(json.dumps(self._done(TURN_TEXT))))
+        assert done["type"] == "response.output_audio_transcript.done"
+        # Nothing was queued ahead of it: the streamed text stands alone.
+        assert not adapter._pending
+
+    def test_empty_done_is_passed_through_untouched(self):
+        # No text in the done: nothing to synthesize, and a placeholder
+        # would be a fabricated transcript. The pipeline shows audio only.
+        adapter = self._adapter()
+        done = json.loads(adapter._adapt(json.dumps(self._done(""))))
+        assert done["type"] == "response.output_audio_transcript.done"
+        assert done["transcript"] == ""
+        assert not adapter._pending
+
+    def test_a_new_response_forgets_its_predecessor(self):
+        # Tracking is per response: one response's done clears the items
+        # that streamed, so the next response's done-only item gets its
+        # own delta.
+        adapter = self._adapter()
+        adapter._adapt(json.dumps(self._done(TURN_TEXT, item="item1")))
+        assert adapter._transcript_delta_items == {"item1"}
+        adapter._adapt(
+            json.dumps({"type": "response.done", "event_id": "e", "response": {"id": "r2"}})
+        )
+        assert adapter._transcript_delta_items == set()
+        delta = json.loads(adapter._adapt(json.dumps(self._done(TURN_TEXT, item="item2"))))
+        assert delta["delta"] == TURN_TEXT
+
+    def test_session_events_reach_the_callback(self):
+        events: list[tuple[str, str | None]] = []
+        adapter = _ServerEventAdapter(None, on_session_event=lambda e, r: events.append((e, r)))
+        assert adapter._adapt(json.dumps({"type": "urun.admission", "status": "queued"})) is None
+        assert (
+            adapter._adapt(
+                json.dumps(
+                    {
+                        "type": "urun.admission",
+                        "status": "rejected",
+                        "reason": "queue-wait budget expired",
+                    }
+                )
+            )
+            is None
+        )
+        adapted = adapter._adapt(
+            json.dumps({"type": "session.updated", "event_id": "e", "session": {"id": "s1"}})
+        )
+        assert adapted is not None
+        assert events == [
+            ("queued", None),
+            ("failed", "queue-wait budget expired"),
+            ("ready", None),
+        ]
+
+    def test_a_raising_session_event_callback_cannot_kill_the_loop(self):
+        def boom(event, detail):
+            raise RuntimeError("callback bug")
+
+        adapter = _ServerEventAdapter(None, on_session_event=boom)
+        assert adapter._adapt(json.dumps({"type": "urun.admission", "status": "queued"})) is None
 
     def test_unparseable_message_is_dropped(self):
         adapter = _ServerEventAdapter(None)
@@ -651,6 +923,53 @@ class TestWire:
 
         # A clean run surfaces no error upstream.
         assert not any(isinstance(f, ErrorFrame) for f in up)
+
+    async def test_done_only_transcript_still_arrives_as_text(self, voice_server):
+        # Production traces show the endpoint sending an item's transcript
+        # as a done event only, and the parent dispatches only deltas — so
+        # the service must bridge the gap or the text never appears.
+        voice_server.transcript_mode = "done_only"
+        down, _ = await _run_voice_test(
+            voice_server,
+            frames_to_send=[
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+        text_frames = [f for f in down if isinstance(f, TTSTextFrame)]
+        assert "".join(f.text for f in text_frames) == TURN_TEXT
+        # The speech itself is untouched by the rewrite.
+        audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
+        assert [f.audio for f in audio_frames] == [TURN_AUDIO]
+
+    async def test_delta_plus_done_never_doubles_the_text(self, voice_server):
+        # When an item's transcript streams as deltas and the done repeats
+        # the whole text, the transcript must arrive exactly once.
+        voice_server.transcript_mode = "delta_plus_done"
+        down, _ = await _run_voice_test(
+            voice_server,
+            frames_to_send=[
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+        text_frames = [f for f in down if isinstance(f, TTSTextFrame)]
+        assert "".join(f.text for f in text_frames) == TURN_TEXT
+
+    async def test_empty_done_leaves_no_text_frames(self, voice_server):
+        # A done with nothing in it means no transcript was produced: the
+        # pipeline must not fabricate one. The reply is audio-only.
+        voice_server.transcript_mode = "done_empty"
+        down, _ = await _run_voice_test(
+            voice_server,
+            frames_to_send=[
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+        assert not [f for f in down if isinstance(f, TTSTextFrame)]
+        audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
+        assert [f.audio for f in audio_frames] == [TURN_AUDIO]
 
     async def test_silence_is_sent_continuously(self, voice_server):
         # The endpoint does its own turn detection: the pipeline sends

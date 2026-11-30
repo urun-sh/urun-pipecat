@@ -47,14 +47,13 @@ example = [
 # The voice-agent mic example needs only the core package plus these:
 # PyAudio for Pipecat's local speaker transport, and sounddevice (whose
 # macOS and Windows wheels bundle PortAudio) for mic selection on every
-# platform that does not drive capture through PipeWire. The Pipecat
-# `silero` extra is the ONNX runtime the caption lane's VAD analyzer
-# runs on. Linux capture needs the PipeWire command-line tools instead —
+# platform that does not drive capture through PipeWire. User captions are
+# the voice session's own input transcription, so the example needs no VAD
+# runtime. Linux capture needs the PipeWire command-line tools instead —
 # see the README.
 mic = [
     "pyaudio>=0.2.14",
     'sounddevice>=0.5; sys_platform != "linux"',
-    "pipecat-ai[silero]>=1.11.0,<2.0",
 ]
 
 [tool.hatch.build.targets.wheel]

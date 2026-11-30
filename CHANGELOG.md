@@ -103,34 +103,42 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   line replaced in place — connecting, queued (with the endpoint's
   admission reason), ready only once the backend session *and* the mic
   stream are both up, listening, replying, ended — over a scrolling
-  transcript. User captions are on by default: interim text shows as a
-  grey line replaced in place, then commits as the turn finalizes, via a
-  second realtime transcription session fed from the same capture
-  (`--no-captions` skips that session entirely — no STT service is
-  constructed, no second connection dialed — as the voice-only baseline;
-  the voice session, its transcript, and playback are unaffected). The
-  agent's transcript shows whenever the endpoint sends one, streamed or
-  as one final block, and a reply with no transcript displays as
-  "audio only" rather than a fabricated one. The status tracks the
-  speaker, not the network: "Agent replying" is driven by the output
-  transport's playout events, so it starts when audio is actually played
-  and ends only when the reply has finished playing — not when generation
-  ends — and a turn's line commits once, whether the transcript finalizes
-  before or after the playout ends. On a terminal every line the
-  UI draws is truncated to the terminal's width, so the redraw stays exact
-  on any window size. If the transcription endpoint refuses the session
-  (HTTP 401/402), captions disable on the first refusal with one short
-  notice and the voice session continues — no retries, no held-back audio.
-  If the transcription endpoint instead falls behind real time, the lane
-  drops mic chunks rather than banking them — one notice reports the
-  shortfall, captions catch up when the endpoint does, and no more than
-  about ten seconds of audio is ever queued between the capture and the
-  endpoint.
+  transcript. User captions are on by default and ride the voice session
+  itself: the session is configured for input transcription (the GA
+  `session.audio.input.transcription` object on the session update), so the
+  one connection transcribes the user's speech — interim deltas show as a
+  grey line replaced in place, then each turn commits as the transcript
+  completes, exactly once however often the endpoint repeats it, and a
+  turn the endpoint never completes leaves no stale partial behind
+  (`--no-captions` sends no transcription config — no second session is
+  constructed or dialed — as the voice-only baseline; the voice session,
+  its transcript, and playback are unaffected). The agent's transcript
+  shows whenever the endpoint sends one, streamed or as one final block,
+  and a reply with no transcript displays as "audio only" rather than a
+  fabricated one. The status tracks the speaker, not the network: "Agent
+  replying" is driven by the output transport's playout events, so it
+  starts when audio is actually played and ends only when the reply has
+  finished playing — not when generation ends — and a turn's line commits
+  once, whether the transcript finalizes before or after the playout ends.
+  On a terminal every line the UI draws is truncated to the terminal's
+  width, so the redraw stays exact on any window size.
   When stdout is not a terminal the same states render as plain readable
-  lines, and logs stay quiet by default: the caption lane's STT
-  diagnostics no longer interleave with the redraw while the voice
-  session's diagnostics still reach the console (`--debug` restores the
-  full stream).
+  lines, and logs stay quiet by default — Pipecat's per-frame logging
+  would interleave with the redraw — while the voice session's
+  diagnostics still reach the console (`--debug` restores the full
+  stream).
+- `UrunRealtimeVoiceService` gains a display-only user transcript preview
+  (`transcript_preview=True`, off by default): when enabled, the service
+  asks the endpoint for the transcription model's current hypothesis of
+  the open utterance and pushes each revision upstream as an
+  `InterimTranscriptionFrame` carrying a `TranscriptPreviewResult`
+  (revision counter and utterance start time), so pipelines can render a
+  live line that replaces itself — never appends — and is dropped once
+  the utterance's transcript commits. Previews are strictly display
+  state: they add no decode work, never enter the conversation history,
+  and an endpoint that predates the feature answers the opt-in with an
+  error the service swallows, so sessions run identically with it off or
+  unsupported.
 - `UrunRealtimeVoiceService` gains a `session_events` callback
   (`(state, reason)`, states `queued` / `ready` / `failed`) so callers
   see the endpoint's admission lifecycle instead of inferring it from

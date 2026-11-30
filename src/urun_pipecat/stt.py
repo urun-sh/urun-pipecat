@@ -251,9 +251,10 @@ class UrunSTTService(OpenAIRealtimeSTTService):
         self._push_error_seq = 0
 
         # Audio the service has sent to the endpoint, in seconds —
-        # the acknowledgement end of a feeder's pending-audio bound (the
-        # voice-agent mic example's caption lane caps its backlog with
-        # this). Counted per wire append that completed, in
+        # the acknowledgement end of a feeder's pending-audio bound: a
+        # feeder subtracts it from what it pushed to know how much of
+        # its audio is still queued (see the property docs). Counted per
+        # wire append that completed, in
         # :meth:`_ws_send`, so audio held back anywhere before the
         # socket — the pre-configuration queue, pipecat's inter-processor
         # queues, a parent-side resampler's retention — stays pending

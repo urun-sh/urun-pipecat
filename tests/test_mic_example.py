@@ -13,7 +13,8 @@ failing mic capture ends the pipeline against a local fake session.
 with a synthetic mic (silence and tone, no hardware) and an in-memory sink:
 capture reaches the session, the reply reaches the sink, and the bounded
 end shuts everything down — including the cases where the session never
-replies or never connects.
+replies or never connects. ``TestSessionCaptions`` pins the user captions
+that ride the same voice session's input transcription.
 """
 
 import asyncio
@@ -35,6 +36,7 @@ from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.workers.runner import WorkerRunner
 
 from test_voice_service import (
+    INPUT_TEXT,
     TEST_KEY,
     TURN_AUDIO,
     TURN_TEXT,
@@ -42,7 +44,6 @@ from test_voice_service import (
     _wait_until,
 )
 from urun_pipecat import (
-    DEFAULT_URUN_STT_MODEL,
     DEFAULT_URUN_VOICE_MODEL,
     UrunRealtimeVoiceService,
 )
@@ -342,276 +343,202 @@ class TestProbeSuppression:
         # captured window held must surface even though the body raised.
         assert self.REAL_DIAGNOSTIC.decode() in capfd.readouterr().err
 
+def _recording_terminal_class(pipecat_mic):
+    """A terminal that records every user caption the wiring delivers."""
 
-class FakeCaptions:
-    """The caption session's contract, as the wiring consumes it: a
-    synchronous non-blocking feed, a fire-and-forget start, a bounded stop,
-    and interim/final callbacks — with the dial itself happening in the
-    background, like the real module's."""
+    class RecordingTerminal(pipecat_mic.VoiceTerminal):
+        def __init__(self, stream):
+            super().__init__(stream=stream, is_tty=False)
+            self.user_captions: list[tuple[str, bool]] = []
 
-    def __init__(self, *, on_event, on_error=None, dial_seconds=30.0):
-        self.on_event = on_event
-        self.on_error = on_error
-        self.dial_seconds = dial_seconds
-        self.fed: list[bytes] = []
-        self.started = False
-        self.stopped = False
+        def on_user_caption(self, text: str, final: bool):
+            self.user_captions.append((text, final))
+            super().on_user_caption(text, final)
 
-    def feed(self, chunk: bytes):
-        self.fed.append(chunk)
-
-    async def start(self):
-        self.started = True
-        # The real module dials the STT endpoint in a background task and
-        # returns immediately; this hang stands in for an unresponsive one.
-        self._dial = asyncio.create_task(asyncio.sleep(self.dial_seconds))
-
-    async def stop(self):
-        self.stopped = True
-        self._dial.cancel()
+    return RecordingTerminal
 
 
-class TestCaptionsWiring:
-    """The caption lane hangs off the same capture, off the voice path."""
+class TestSessionCaptions:
+    """User captions come from the voice session's own input transcription.
 
-    async def test_captured_chunks_fan_out_to_the_caption_feed(
-        self, pipecat_mic, voice_server, capsys
-    ):
-        events: list[tuple[str, bool]] = []
-        captions = FakeCaptions(on_event=lambda text, final: events.append((text, final)))
-        mic = _synthetic_mic_class(pipecat_mic)("auto")
-        terminal = pipecat_mic.VoiceTerminal(stream=io.StringIO(), is_tty=False)
-        await pipecat_mic.run_session(
-            mic,
-            RecordingSink(),
-            api_key=TEST_KEY,
-            base_url=voice_server.url,
-            terminal=terminal,
-            captions=captions,
-            session_seconds=1.0,
-        )
-        # The same capture fed both lanes...
-        assert voice_server.appended_audio
-        assert captions.fed == voice_server.appended_audio
-        # ...the caption lane started without blocking and was stopped.
-        assert captions.started and captions.stopped
+    The session update carries the transcription config when captions are
+    on and nothing when they are off; the endpoint's interim deltas
+    accumulate into the running partial the terminal replaces in place; the
+    completed transcript commits exactly once — however often the endpoint
+    repeats it — and a turn the endpoint never completes leaves no stale
+    partial behind for the next one.
+    """
 
-    async def test_no_captions_means_no_tap_and_no_feed(
-        self, pipecat_mic, voice_server, capsys
-    ):
-        mic = _synthetic_mic_class(pipecat_mic)("auto")
-        await pipecat_mic.run_session(
-            mic,
-            RecordingSink(),
-            api_key=TEST_KEY,
-            base_url=voice_server.url,
-            session_seconds=0.8,
-        )
-        transport = _pipeline_transport(pipecat_mic)
-        assert transport._tap is None
-
-    async def test_an_unresponsive_caption_lane_never_delays_the_voice_reply(
-        self, pipecat_mic, voice_server, capsys
-    ):
-        # The caption module dials in the background; even a dial that
-        # hangs for the whole session must not delay the voice session's
-        # readiness or its reply.
-        captions = FakeCaptions(on_event=lambda text, final: None, dial_seconds=60.0)
-        mic = _synthetic_mic_class(pipecat_mic)("auto")
+    async def _run(self, pipecat_mic, server, *, pattern=None, seconds=4.0, **kwargs):
+        """Run a bounded session, with silence leading so the session update
+        — and with it the transcription config — lands before the first
+        loud append can trigger a turn."""
+        mic = PatternMic(pipecat_mic, pattern or [(False, 40), (True, 5)])
+        terminal = _recording_terminal_class(pipecat_mic)(io.StringIO())
         sink = RecordingSink()
         await pipecat_mic.run_session(
             mic,
             sink,
             api_key=TEST_KEY,
-            base_url=voice_server.url,
-            captions=captions,
-            session_seconds=1.0,
-        )
-        audio = b"".join(f.audio for f in sink.received if isinstance(f, TTSAudioRawFrame))
-        assert TURN_AUDIO in audio
-        assert captions.fed
-
-    async def test_captions_and_session_states_reach_the_terminal(
-        self, pipecat_mic, voice_server, capsys
-    ):
-        buffer = io.StringIO()
-        terminal = pipecat_mic.VoiceTerminal(stream=buffer, is_tty=False)
-        captions = FakeCaptions(
-            on_event=lambda text, final: terminal.on_user_caption(text, final)
-        )
-        mic = _synthetic_mic_class(pipecat_mic)("auto", speak_chunks=0)
-        await pipecat_mic.run_session(
-            mic,
-            RecordingSink(),
-            api_key=TEST_KEY,
-            base_url=voice_server.url,
+            base_url=server.url,
             terminal=terminal,
-            captions=captions,
-            session_seconds=1.0,
+            session_seconds=seconds,
+            **kwargs,
         )
-        out = buffer.getvalue()
-        # The voice session's status line. The mic stays silent, so the
-        # session's ready state is reached and printed before anything
-        # supersedes it.
-        assert "session: ready" in out
-        assert "limit reached, ending" in out
-        # ...and the caption lane's user turn, as the wiring delivered it.
-        captions.on_event("What is two plus three?", True)
-        assert "you: What is two plus three?" in buffer.getvalue()
+        return terminal, sink
 
-    async def test_the_real_caption_lane_never_touches_the_voice_path(
-        self, pipecat_mic, voice_server, capsys
+    async def test_the_session_update_configures_input_transcription(
+        self, pipecat_mic, voice_server
     ):
-        # The real captions module — the one the wheel ships — wired the
-        # way main() wires it, against a dial that can never connect. The
-        # voice session must neither wait on it nor fail with it, and the
-        # bounded stop must come back.
-        captions_mod = _load("captions_module", EXAMPLE_DIR / "captions.py")
-        events: list[tuple[str, bool]] = []
-        errors: list[str] = []
-        captions = captions_mod.build_captions(
-            api_key=TEST_KEY,
-            base_url="ws://127.0.0.1:1/v1/realtime",
-            on_event=lambda text, final: events.append((text, final)),
-            on_error=errors.append,
+        terminal, _ = await self._run(pipecat_mic, voice_server)
+        (update,) = voice_server.session_updates
+        # The wire payload is the model-free empty object: the session
+        # transcribes with the model it is bound to, and the endpoint
+        # refuses an update naming another one.
+        assert update["session"]["audio"]["input"]["transcription"] == {}
+        assert voice_server.transcription_config == {}
+        assert voice_server.transcription_configured is True
+        # The user's turn committed once, from the session's transcription.
+        out = terminal._stream.getvalue()
+        assert out.count(f"you: {INPUT_TEXT}") == 1, out
+
+    async def test_partials_accumulate_into_the_running_text(
+        self, pipecat_mic, voice_server
+    ):
+        terminal, _ = await self._run(pipecat_mic, voice_server)
+        events = terminal.user_captions
+        interims = [text for text, final in events if not final]
+        finals = [text for text, final in events if final]
+        # The endpoint's deltas are fragments; the wiring accumulates them,
+        # so each interim carries the running text so far and the terminal
+        # can replace its line in place.
+        assert interims == ["What is ", "What is two plus", INPUT_TEXT], interims
+        # The final is the turn's complete text, delivered once.
+        assert finals == [INPUT_TEXT], finals
+
+    async def test_a_repeated_final_commits_once(self, pipecat_mic, voice_server):
+        # The endpoint repeating a turn's completed transcript must not
+        # commit the turn twice.
+        voice_server.input_transcript_mode = "final_twice"
+        terminal, _ = await self._run(pipecat_mic, voice_server)
+        out = terminal._stream.getvalue()
+        assert out.count(f"you: {INPUT_TEXT}") == 1, out
+
+    async def test_a_final_without_partials_commits_alone(
+        self, pipecat_mic, voice_server
+    ):
+        # A turn whose transcript arrives as the completed event only — no
+        # interim deltas — still commits, once.
+        voice_server.input_transcript_mode = "final_only"
+        terminal, _ = await self._run(pipecat_mic, voice_server)
+        assert terminal.user_captions == [(INPUT_TEXT, True)], terminal.user_captions
+
+    async def test_a_stale_partial_never_leaks_into_the_next_turn(
+        self, pipecat_mic, voice_server
+    ):
+        # A turn the endpoint never completed must not fold its unfinalized
+        # text into the next turn's partial.
+        voice_server.input_transcript_mode = "deltas_no_final"
+        voice_server.turns = [
+            {"chunks": [_turn_chunk(i) for i in range(2)], "transcript": "First reply",
+             "input_transcript": "first words"},
+            {"chunks": [_turn_chunk(10 + i) for i in range(2)], "transcript": "Second reply",
+             "input_transcript": "second try"},
+        ]
+        pattern = [(False, 40), (True, 5), (False, 60), (True, 5)]
+        terminal, _ = await self._run(pipecat_mic, voice_server, pattern=pattern, seconds=6.0)
+        interims = [text for text, final in terminal.user_captions if not final]
+        # Each turn's deltas are fragments; the second turn's first interim
+        # carries none of the first turn's unfinalized text.
+        assert interims == [
+            "firs",
+            "first wo",
+            "first words",
+            "seco",
+            "second t",
+            "second try",
+        ], interims
+        assert not [text for text, final in terminal.user_captions if final]
+
+    async def test_no_captions_sends_no_transcription_config(
+        self, pipecat_mic, voice_server
+    ):
+        # --no-captions: the session update carries no transcription config,
+        # the endpoint transcribes nothing, and no user caption renders —
+        # while the agent's reply is unaffected. The preview opt-in rides
+        # the transcript lane, so it is implied off too.
+        terminal, sink = await self._run(
+            pipecat_mic, voice_server, user_captions=False
         )
-        mic = _synthetic_mic_class(pipecat_mic)("auto")
-        sink = RecordingSink()
-        await pipecat_mic.run_session(
-            mic,
-            sink,
-            api_key=TEST_KEY,
-            base_url=voice_server.url,
-            captions=captions,
-            session_seconds=1.0,
-        )
+        (update,) = voice_server.session_updates
+        assert "audio" not in update["session"]
+        assert voice_server.transcription_config is None
+        assert voice_server.transcription_configured is False
+        assert voice_server.input_transcription_events == 0
+        assert voice_server.preview_opt_ins == []
+        assert not terminal.user_captions
+        assert "you:" not in terminal._stream.getvalue()
+        # The voice path is untouched.
         audio = b"".join(f.audio for f in sink.received if isinstance(f, TTSAudioRawFrame))
         assert TURN_AUDIO in audio
-        # The wiring stopped the lane, which never raised past the
-        # session: single-shot closed, no task left running.
-        assert captions._closed and captions._task is None
-        # Whatever the dead dial reported stayed on the caption lane's
-        # own error callback, pre-labeled: the lane owns the "captions:"
-        # label for everything it forwards, so the terminal can show its
-        # notes as caption-lane notes.
-        assert all(message.startswith("captions:") for message in errors)
 
-    async def test_an_http_402_disables_captions_on_the_first_refusal(
-        self, pipecat_mic, voice_server, capsys
+    async def test_preview_revisions_replace_the_running_partial(
+        self, pipecat_mic, voice_server
     ):
-        # A payment/quota refusal must not retry: captions disable on the
-        # first refusal — one STT upgrade, one actionable notice — and the
-        # voice session runs to its bounded end untouched.
-        import test_stt_service
-
-        stt = await test_stt_service.FakeUrunRealtimeServer(
-            model=DEFAULT_URUN_STT_MODEL, api_key=TEST_KEY, refuse_with=402
-        ).start()
-        try:
-            captions_mod = _load("captions_module", EXAMPLE_DIR / "captions.py")
-            events: list[tuple[str, bool]] = []
-            errors: list[str] = []
-            terminal = pipecat_mic.VoiceTerminal(stream=io.StringIO(), is_tty=False)
-
-            def on_caption_error(message: str):
-                errors.append(message)
-                terminal.on_caption_error(message)
-
-            captions = captions_mod.build_captions(
-                api_key=TEST_KEY,
-                base_url=stt.url,
-                on_event=lambda text, final: events.append((text, final)),
-                on_error=on_caption_error,
-            )
-            mic = _synthetic_mic_class(pipecat_mic)("auto")
-            sink = RecordingSink()
-            await pipecat_mic.run_session(
-                mic,
-                sink,
-                api_key=TEST_KEY,
-                base_url=voice_server.url,
-                terminal=terminal,
-                captions=captions,
-                session_seconds=1.0,
-            )
-            audio = b"".join(
-                f.audio for f in sink.received if isinstance(f, TTSAudioRawFrame)
-            )
-            assert TURN_AUDIO in audio, "a refused caption lane broke the voice session"
-            # One refusal, not a retry loop: one upgrade reached the server.
-            assert len(stt.upgrades) == 1, stt.upgrades
-            # Exactly one actionable notice, and nothing else.
-            assert len(errors) == 1, errors
-            assert errors[0].startswith("captions"), errors
-            assert "402" in errors[0], errors
-            # The lane is closed for good: feeding it afterwards is a no-op.
-            assert captions._closed and captions._task is None
-            out = terminal._stream.getvalue()
-            assert out.count("captions disabled") == 1, out
-            assert "limit reached, ending" in out
-        finally:
-            await stt.close()
-
-    async def test_a_queued_dial_shows_in_the_terminal(self, pipecat_mic, capsys):
-        server = await FakeUrunVoiceServer(
-            model=DEFAULT_URUN_VOICE_MODEL, api_key=TEST_KEY
-        ).start()
-        server.admission = {
-            "type": "urun.admission",
-            "event_id": "srv_admission",
-            "status": "waiting",
-            "reason": "capacity",
+        # The opted-in endpoint streams the whole hypothesis per revision;
+        # the wiring REPLACES the interim caption with each one instead of
+        # accumulating, ignores the committed fragments while the
+        # hypothesis drives, and the completed transcript still commits the
+        # turn exactly once — after it, a straggling revision cannot
+        # re-open the closed display.
+        voice_server.preview_script = [
+            {"start_ms": 0, "rev": 1, "text": "What is"},
+            {"start_ms": 0, "rev": 2, "text": "What is two plus"},
+            {"start_ms": 0, "rev": 3, "text": "What is two plus three?"},
+        ]
+        voice_server.preview_straggler = {
+            "start_ms": 0,
+            "rev": 4,
+            "text": "What is two plus three?!",
         }
-        try:
-            buffer = io.StringIO()
-            terminal = pipecat_mic.VoiceTerminal(stream=buffer, is_tty=False)
-            mic = _synthetic_mic_class(pipecat_mic)("auto", speak_chunks=0)
-            await pipecat_mic.run_session(
-                mic,
-                RecordingSink(),
-                api_key=TEST_KEY,
-                base_url=server.url,
-                terminal=terminal,
-                session_seconds=1.0,
-            )
-            out = buffer.getvalue()
-            assert "session: queued (capacity)" in out
-            assert "session: ready" in out
-        finally:
-            await server.close()
+        terminal, _ = await self._run(pipecat_mic, voice_server)
+        assert voice_server.preview_opt_ins == [
+            {"type": "urun.transcript_preview", "enabled": True}
+        ]
+        assert terminal.user_captions == [
+            ("What is", False),
+            ("What is two plus", False),
+            ("What is two plus three?", False),
+            (INPUT_TEXT, True),
+        ], terminal.user_captions
 
-
-def _pipeline_transport(pipecat_mic):
-    """The MicInputTransport of a freshly built pipeline, for wiring checks."""
-    mic = pipecat_mic.MicStream("auto")
-    pipeline = pipecat_mic.build_pipeline(mic, FrameProcessor(), api_key="urun_sk_dummy")
-    (transport_input,) = [
-        p for p in pipeline.processors if isinstance(p, pipecat_mic.MicInputTransport)
-    ]
-    return transport_input
-
-
-class TestQuietLogs:
-    """Quiet by default: caption-lane STT chatter stays off the console,
-    voice diagnostics stay on."""
-
-    def test_caption_lane_noise_is_dropped_and_voice_kept(self, pipecat_mic):
-        drop = pipecat_mic._drop_caption_lane_logs
-        # The caption lane's records all name STT: its service, its
-        # refusals, its retries, its drains.
-        for message in (
-            "UrunSTTService#0 connection lasted only 0.0s (1/3 consecutive quick failures)",
-            "UrunSTTService#0 reconnecting, attempt 2",
-            "Error connecting to OpenAI Realtime STT: rejected: HTTP 402",
-            "PipelineWorker#1: ErrorFrame#1(error: ...Realtime STT: HTTP 402)",
-        ):
-            assert drop({"message": message}) is False, message
-        # The voice session's records never mention STT.
-        for message in (
-            "UrunRealtimeVoiceService#1 websocket reconnection failed verification",
-            "Error connecting to OpenAI Realtime voice: rejected: HTTP 500",
-        ):
-            assert drop({"message": message}) is True, message
+    async def test_no_preview_keeps_the_delta_accumulation_and_the_same_commit(
+        self, pipecat_mic, voice_server
+    ):
+        # --no-preview: no opt-in on the wire, and the captions behave
+        # exactly as without the feature — fragments accumulate, the final
+        # commits once. The committed caption is IDENTICAL to the
+        # previewed run's: the display path never touches the commit. The
+        # server still carries its scripted revisions, so the unopted
+        # session proves it ignores preview events it never asked for.
+        voice_server.preview_script = [
+            {"start_ms": 0, "rev": 1, "text": "What is"},
+            {"start_ms": 0, "rev": 2, "text": "What is two plus"},
+        ]
+        previewed_terminal, _ = await self._run(pipecat_mic, voice_server)
+        assert voice_server.preview_opt_ins == [
+            {"type": "urun.transcript_preview", "enabled": True}
+        ]
+        voice_server.preview_opt_ins.clear()
+        plain_terminal, _ = await self._run(pipecat_mic, voice_server, user_previews=False)
+        assert voice_server.preview_opt_ins == []
+        previewed_finals = [text for text, final in previewed_terminal.user_captions if final]
+        plain_finals = [text for text, final in plain_terminal.user_captions if final]
+        assert plain_finals == previewed_finals == [INPUT_TEXT]
+        plain_interims = [text for text, final in plain_terminal.user_captions if not final]
+        # Without previews the deltas accumulate as always — no revision
+        # ever replaced the running partial.
+        assert plain_interims == ["What is ", "What is two plus", INPUT_TEXT], plain_interims
 
 
 # --- Reply playout and turn lifecycle ---------------------------------------

@@ -89,14 +89,14 @@ class TestPipedRendering:
         stream = io.StringIO()
         term = terminal_ui.VoiceTerminal(stream=stream, is_tty=False)
         _feed_sequence(term)
-        term.on_caption_error("captions: STT session stalled; captions degraded")
+        term.error("a note the network sent\x1b[2Jwith an escape in it")
         term.on_session_ended("60s limit reached, ending")
         out = stream.getvalue()
         assert "\x1b" not in out
-        assert "captions: STT session stalled; captions degraded" in out
+        assert "error: a note the network sentwith an escape in it" in out
         assert "session: 60s limit reached, ending" in out
 
-    def test_caption_lanes_are_named_in_errors(self, terminal_ui):
+    def test_pipeline_errors_are_named(self, terminal_ui):
         stream = io.StringIO()
         term = terminal_ui.VoiceTerminal(stream=stream, is_tty=False)
         term.error("Error connecting to ws://fake")
@@ -115,7 +115,7 @@ class TestTerminalRendering:
         # The live region is redrawn by rewinding over what was drawn —
         # a cursor-up escape — with the ready status.
         assert re.search(r"\x1b\[\d+A", first)
-        assert "Ready — speak now" in first
+        assert "Listening…" in first
         before = len(first)
         term.on_mic_signal()
         second = stream.getvalue()[before:]
@@ -198,13 +198,14 @@ class TestReadyRequiresBothSides:
         stream.truncate(0)
         term._pending_committed.clear()
         term.on_mic_streaming()
-        assert "Ready — speak now" in stream.getvalue()
+        assert "Listening…" in stream.getvalue()
 
     def test_ready_waits_for_the_backend(self, terminal_ui):
         stream = io.StringIO()
         term = terminal_ui.VoiceTerminal(stream=stream, is_tty=True)
         term.on_mic_streaming()
-        assert "Ready — speak now" not in stream.getvalue()
+        term.on_mic_signal()
+        assert "Listening…" not in stream.getvalue()
         assert "Connecting…" in stream.getvalue()
 
 
@@ -342,7 +343,7 @@ class TestTerminalWidth:
         assert len(you) == 1 and you[0].endswith("…"), rows
         assert len(agent) == 1 and agent[0].endswith("…"), rows
         assert "session: 60s limit reached, ending" in joined
-        assert joined.count("Ready — speak now") == 0  # superseded long ago
+        assert "Listening…" not in joined  # superseded long ago
         assert rows[-1] == "60s session limit  ·  Ctrl+C to exit"
         assert "○  Session ended" in rows[-2]
 
@@ -355,6 +356,8 @@ class TestReplyStatusIsPlayouts:
         # status line stays the mic's until playout starts.
         tty = io.StringIO()
         term = terminal_ui.VoiceTerminal(stream=tty, is_tty=True)
+        term.on_session_event("ready")
+        term.on_mic_streaming()
         term.on_mic_signal()
         term.on_agent_text("Early text")
         assert "Listening…" in tty.getvalue()
@@ -585,4 +588,3 @@ class TestRegionFitsTheTerminal:
         assert len(rows) == len(set(rows)), rows
         joined = "\n".join(rows)
         assert "q29?" in joined and "a29." in joined
-

@@ -6,6 +6,20 @@ so the library owns the realtime session: the dial, the continuous audio
 including silence, the server's turn detection, and the teardown. The
 application code never opens a WebSocket.
 
+The one session also transcribes the user's speech: the service's session
+properties configure input transcription (``session.audio.input.transcription``),
+and the parent emits the transcript upstream as ``InterimTranscriptionFrame``
+deltas and a ``TranscriptionFrame`` final — the user captions. No second
+inference session, no second connection: the voice-only ``--no-captions``
+run simply omits the transcription config from the session update.
+
+With captions on, the run also opts into the endpoint's replaceable
+speech-in-progress hypothesis (``--no-preview`` declines): while the user
+speaks, the interim caption shows the whole current hypothesis, each
+revision replacing the last, and the completed transcript still commits
+the turn as before. The preview is display-only — it never enters the
+conversation.
+
 While the session runs, one status line carries its state and the
 conversation renders beneath it as captions — see ``terminal_ui`` and the
 example's README. Piped output gets plain, once-per-state lines instead.
@@ -35,21 +49,33 @@ from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     ErrorFrame,
+    Frame,
     InputAudioRawFrame,
+    InterimTranscriptionFrame,
     LLMFullResponseEndFrame,
     StartFrame,
-    Frame,
+    TranscriptionFrame,
     TTSTextFrame,
 )
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.openai.realtime.events import (
+    AudioConfiguration,
+    AudioInput,
+    InputAudioTranscription,
+    SessionProperties,
+)
 from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.workers.runner import WorkerRunner
 
-from urun_pipecat import URUN_REALTIME_URL, UrunRealtimeVoiceService
+from urun_pipecat import (
+    URUN_REALTIME_URL,
+    TranscriptPreviewResult,
+    UrunRealtimeVoiceService,
+)
 
 SESSION_SECONDS = 60
 """One bounded session: the pipeline ends after this many seconds."""
@@ -120,17 +146,11 @@ class MicInputTransport(BaseInputTransport):
     The picker captures mono PCM16 at the session's rate (``pw-record`` with
     a PipeWire source name on Linux, PortAudio elsewhere), so the audio
     reaches the session verbatim, silence included.
-
-    ``tap``, when given, is the caption session's feed: each captured chunk
-    is mirrored to it before the frame is pushed. The feed is synchronous
-    and non-blocking, so a caption lane that falls behind can never slow
-    the voice session's audio.
     """
 
-    def __init__(self, mic: MicStream, params: TransportParams, tap=None):
+    def __init__(self, mic: MicStream, params: TransportParams):
         super().__init__(params)
         self._mic = mic
-        self._tap = tap
         self._capture_task = None
 
     async def start(self, frame: StartFrame):
@@ -141,8 +161,6 @@ class MicInputTransport(BaseInputTransport):
     async def _capture(self):
         try:
             async for chunk in self._mic.chunks():
-                if self._tap is not None:
-                    self._tap.feed(chunk)
                 await self.push_audio_frame(
                     InputAudioRawFrame(chunk, self.sample_rate, 1)
                 )
@@ -173,9 +191,9 @@ class MicInputTransport(BaseInputTransport):
 class MicSpeakerTransport(BaseTransport):
     """Local transport: Sense cheese mic capture, Pipecat speaker playback."""
 
-    def __init__(self, mic: MicStream, speaker: FrameProcessor, tap=None):
+    def __init__(self, mic: MicStream, speaker: FrameProcessor):
         super().__init__()
-        self._input = MicInputTransport(mic, TRANSPORT_PARAMS, tap=tap)
+        self._input = MicInputTransport(mic, TRANSPORT_PARAMS)
         self._speaker = speaker
 
     def input(self) -> FrameProcessor:
@@ -190,6 +208,7 @@ class TerminalFeedback(BaseObserver):
     a processor: capture reaching the session, the first non-silent mic
     signal, the reply's playout start and end (the output transport's own
     speaking events), the agent's transcript pieces and their completion,
+    the user's captions from the voice session's own input transcription,
     and every error frame. A session that sits quiet after its start is
     then diagnosable at a glance — capture but no signal means the source
     is silent; signal but no reply means the endpoint heard nothing it
@@ -221,6 +240,27 @@ class TerminalFeedback(BaseObserver):
         self._terminal = terminal
         self._mic_streaming = False
         self._mic_signal = False
+        # The user's caption, from the voice session's own input
+        # transcription. The endpoint's interim deltas are fragments of the
+        # turn's text, so they accumulate into the running partial the UI
+        # replaces in place; the completed transcript is the turn's whole
+        # text and commits once. ``_user_partial_item`` is the conversation
+        # item the partial belongs to, so a new item's first delta drops the
+        # previous turn's unfinalized text instead of folding it in;
+        # ``_user_final_item`` is the item whose final already committed, so
+        # a repeated final — and deltas straggling past it — cannot commit
+        # or un-commit the turn twice.
+        self._user_partial = ""
+        self._user_partial_item = None
+        self._user_final_item = None
+        # Whether the endpoint's replaceable hypothesis is driving the
+        # interim caption for the current turn. A preview revision REPLACES
+        # the partial wholesale (it is the whole hypothesis so far, not a
+        # fragment), and while it drives, the committed interim deltas —
+        # fragments of already-stable text — are ignored: the hypothesis
+        # shows everything they would add. The completed transcript ends
+        # the preview's turn and commits as before, preview or not.
+        self._preview_active = False
         # Frame ids already acted on. The worker honors
         # ``observe_every_push=False`` only from newer pipecats; older ones
         # deliver every push of a frame — each hop of its journey — so the
@@ -265,8 +305,101 @@ class TerminalFeedback(BaseObserver):
         elif isinstance(frame, LLMFullResponseEndFrame):
             if self._first_seen(frame):
                 self._terminal.on_agent_transcript_final()
+        elif isinstance(frame, InterimTranscriptionFrame):
+            if self._first_seen(frame):
+                self._on_user_partial(frame)
+        elif isinstance(frame, TranscriptionFrame):
+            if self._first_seen(frame):
+                self._on_user_final(frame)
         elif isinstance(frame, ErrorFrame):
             self._terminal.error(frame.error)
+
+    def _on_user_partial(self, frame: InterimTranscriptionFrame):
+        """One interim delta of the user's turn: extend the running partial.
+
+        A preview revision (``result`` is a ``TranscriptPreviewResult``) is
+        not a fragment: it is the endpoint's whole hypothesis for the
+        utterance so far, so it REPLACES the running partial — and once it
+        drives, the plain interim deltas are ignored, because the
+        hypothesis already shows the text they commit. A preview for the
+        item whose final already committed is a straggler from a closed
+        turn and is dropped.
+
+        Plain deltas are fragments, so they accumulate into the turn's
+        running text and the UI replaces its interim line in place. A delta
+        for a different conversation item starts a new turn: whatever the
+        last one left unfinalized is stale and is dropped rather than folded
+        into the new text. A delta for the item whose final already
+        committed is a straggler from a closed turn and is dropped too.
+        """
+        if isinstance(frame.result, TranscriptPreviewResult):
+            if frame.result.item_id is not None and frame.result.item_id == self._user_final_item:
+                return
+            self._preview_active = True
+            self._user_partial = frame.text
+            self._user_partial_item = frame.result.item_id
+            if self._user_partial.strip():
+                self._terminal.on_user_caption(self._user_partial, False)
+            return
+        if self._preview_active:
+            return
+        item = getattr(frame.result, "item_id", None)
+        if item is not None and item != self._user_partial_item:
+            self._user_partial = ""
+            self._user_partial_item = item
+        if item is not None and item == self._user_final_item:
+            return
+        self._user_partial += frame.text
+        if self._user_partial.strip():
+            self._terminal.on_user_caption(self._user_partial, False)
+
+    def _on_user_final(self, frame: TranscriptionFrame):
+        """The user's completed transcript: commit it, once per item.
+
+        The final carries the turn's whole text, so it replaces any running
+        partial — preview-driven or accumulated — rather than extending it,
+        and it ends the preview's turn: the next utterance's hypothesis
+        starts from a clean line. A final whose item already committed is
+        the endpoint's repeat, not a new turn, and is dropped — a committed
+        turn never commits twice.
+        """
+        item = getattr(frame.result, "item_id", None)
+        if item is not None and item == self._user_final_item:
+            return
+        self._user_final_item = item
+        self._user_partial = ""
+        self._user_partial_item = None
+        self._preview_active = False
+        self._terminal.on_user_caption(frame.text, True)
+
+
+def _voice_settings(user_captions: bool):
+    """The voice session's settings: input transcription when captions are on.
+
+    Transcription rides the parent's session properties — the
+    ``session.audio.input.transcription`` object the OpenAI Realtime API
+    (and uRun's realtime proxy) defines — so the one voice session also
+    transcribes the user's speech, and the parent emits the transcript
+    upstream as ``InterimTranscriptionFrame`` deltas and a
+    ``TranscriptionFrame`` final. The config is the model-free empty object:
+    the endpoint transcribes with the model the session is bound to, and it
+    rejects an update that names another one — Pipecat's default field value
+    is OpenAI's ``gpt-realtime-whisper``, so it is left unset. ``None`` sends
+    no transcription config, so the session transcribes nothing: that is
+    ``--no-captions``.
+    """
+    if not user_captions:
+        return None
+    # ``model_construct`` skips Pipecat's ``model`` default: the field is a
+    # plain string, so ``None`` cannot pass validation anywhere, but the
+    # settings' ``exclude_none`` dump is what turns it into the empty
+    # ``session.audio.input.transcription = {}`` the endpoint accepts.
+    transcription = InputAudioTranscription.model_construct(model=None)
+    return UrunRealtimeVoiceService.Settings(
+        session_properties=SessionProperties(
+            audio=AudioConfiguration(input=AudioInput(transcription=transcription))
+        )
+    )
 
 
 def build_pipeline(
@@ -275,23 +408,30 @@ def build_pipeline(
     *,
     api_key: str | None = None,
     base_url: str | None = None,
-    tap=None,
+    user_captions: bool = True,
+    user_previews: bool = True,
     on_session_event=None,
 ) -> Pipeline:
     """The voice-agent pipeline: mic capture, the service, speaker playback.
 
     ``api_key`` and ``base_url`` default to the uRun key environment and the
     hosted voice-agent endpoint; the overrides exist so tests can target a
-    local fake of the endpoint. ``tap`` mirrors captured chunks to the
-    caption session (``None`` with ``--no-captions``); ``on_session_event``
+    local fake of the endpoint. ``user_captions`` turns the session's own
+    input transcription on (the default) or off — the ``--no-captions``
+    voice-only baseline sends no transcription config and gets no user
+    captions; ``user_previews`` opts the session into the endpoint's
+    replaceable speech-in-progress hypothesis (the default, captions
+    only — the preview rides the transcript lane); ``on_session_event``
     receives the voice session's queued/ready/failed status.
     """
-    transport = MicSpeakerTransport(mic, speaker, tap=tap)
+    transport = MicSpeakerTransport(mic, speaker)
     service = UrunRealtimeVoiceService(
         model="voice-agent",
         api_key=api_key,
         base_url=base_url or URUN_REALTIME_URL,
         session_events=on_session_event,
+        settings=_voice_settings(user_captions),
+        transcript_preview=user_captions and user_previews,
     )
     return Pipeline([transport.input(), service, transport.output()])
 
@@ -303,7 +443,8 @@ async def run_session(
     api_key: str | None = None,
     base_url: str | None = None,
     terminal: VoiceTerminal | None = None,
-    captions=None,
+    user_captions: bool = True,
+    user_previews: bool = True,
     session_seconds: float = SESSION_SECONDS,
 ):
     """Run one bounded session over the built pipeline until it ends.
@@ -312,9 +453,8 @@ async def run_session(
     real transport, the real service, and the bounded end with a synthetic
     mic, a local endpoint, and an in-memory speaker. ``terminal`` receives
     the session's states and captions (one is created for stdout when not
-    given); ``captions``, when given, is the transcription
-    session's feed: started fire-and-forget, fed by the capture transport,
-    and stopped with a bounded teardown at the session's end.
+    given); ``user_captions`` turns the session's input transcription on or
+    off; ``user_previews`` opts in or out of the replaceable hypothesis.
     """
     if terminal is None:
         terminal = VoiceTerminal()
@@ -324,7 +464,8 @@ async def run_session(
             speaker,
             api_key=api_key,
             base_url=base_url,
-            tap=captions,
+            user_captions=user_captions,
+            user_previews=user_previews,
             on_session_event=terminal.on_session_event,
         ),
         params=PipelineParams(
@@ -332,12 +473,7 @@ async def run_session(
         ),
     )
     worker.add_observer(TerminalFeedback(terminal))
-    if captions is not None:
-        # Fire-and-forget: the caption session dials and configures on its
-        # own, so a slow or unresponsive STT endpoint never delays the
-        # voice session's readiness or its replies.
-        await captions.start()
-    runner = WorkerRunner(handle_sigint=False)
+    runner = WorkerRunner()
     await runner.add_workers(worker)
 
     ended: list[str] = []
@@ -354,28 +490,11 @@ async def run_session(
         await runner.run()
     finally:
         bounded.cancel()
-        if captions is not None:
-            await captions.stop()
         if not ended:
             # A capture failure or dropped session can end the pipeline
             # before the timer: close the status out rather than leave it
             # live.
             terminal.on_session_ended("ended")
-
-
-def _drop_caption_lane_logs(record) -> bool:
-    """Quiet-mode sink filter: keep voice diagnostics, drop the caption
-    lane's STT chatter.
-
-    Every record the caption lane's transcription session and its
-    pipeline worker emit names STT — its service, its refusals, its
-    retries, its drains — and the lane reports what a user needs through
-    the terminal's own caption notice instead. A repeating reconnect
-    failure would otherwise interleave with the redraw and garble the
-    live region. The voice session's records never mention STT, so its
-    errors keep printing here.
-    """
-    return "STT" not in record["message"]
 
 
 def main():
@@ -385,7 +504,15 @@ def main():
     parser.add_argument(
         "--no-captions",
         action="store_true",
-        help="Voice only: skip the caption session entirely (latency baseline)",
+        help="Voice only: no input transcription on the session (latency baseline)",
+    )
+    parser.add_argument(
+        "--no-preview",
+        action="store_true",
+        help=(
+            "Captions from the completed transcripts alone: decline the endpoint's"
+            " replaceable speech-in-progress hypothesis (implied by --no-captions)"
+        ),
     )
     parser.add_argument(
         "--debug", action="store_true", help="Show Pipecat and session logs (quiet by default)"
@@ -394,15 +521,11 @@ def main():
     if not args.debug:
         # Quiet by default: the terminal carries the session's state, and
         # Pipecat's per-frame logging would garble the live status line.
-        # The caption lane's own STT diagnostics (dial retries, refusals,
-        # drains) would do the same, and the lane reports what matters
-        # through the terminal itself; the voice session's records never
-        # mention STT, so they keep reaching the console. --debug restores
-        # the full log stream, caption lane included.
+        # --debug restores the full log stream.
         from loguru import logger
 
         logger.remove()
-        logger.add(sys.stderr, level="WARNING", filter=_drop_caption_lane_logs)
+        logger.add(sys.stderr, level="WARNING")
     device = args.device or (select_microphone() if sys.stdin.isatty() else "auto")
     print(f"Microphone source: {device}")
     mic = MicStream(device)
@@ -434,21 +557,17 @@ def main():
                     LocalAudioTransportParams(audio_out_enabled=True)
                 )
             terminal = VoiceTerminal()
-            captions = None
-            if not args.no_captions:
-                # The caption session is a second inference session; the
-                # voice-only baseline constructs none of it — no service,
-                # no dial, no audio fan-out.
-                if __package__:
-                    from .captions import build_captions
-                else:
-                    from captions import build_captions
-
-                captions = build_captions(
-                    on_event=terminal.on_user_caption,
-                    on_error=terminal.on_caption_error,
-                )
-            await run_session(mic, speaker.output(), terminal=terminal, captions=captions)
+            # Captions are the voice session's own input transcription;
+            # --no-captions runs the session without the transcription
+            # config — no second session to construct or dial. The preview
+            # opt-in rides the transcript lane, so --no-captions implies it.
+            await run_session(
+                mic,
+                speaker.output(),
+                terminal=terminal,
+                user_captions=not args.no_captions,
+                user_previews=not args.no_preview,
+            )
         finally:
             await mic.stop()
 

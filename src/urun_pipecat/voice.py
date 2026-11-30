@@ -24,9 +24,11 @@ from typing import Any
 
 from loguru import logger
 from pipecat.audio.utils import create_file_resampler
-from pipecat.frames.frames import InputAudioRawFrame
+from pipecat.frames.frames import InputAudioRawFrame, InterimTranscriptionFrame
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.openai.realtime import events as _realtime_events
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
+from pipecat.utils.time import time_now_iso8601
 from websockets.exceptions import ConnectionClosedOK
 
 from .stt import URUN_REALTIME_URL, _is_blank_model
@@ -36,6 +38,30 @@ DEFAULT_URUN_VOICE_MODEL = "voice-agent"
 
 URUN_VOICE_SAMPLE_RATE = 24000
 """The voice-agent session's PCM rate: 24 kHz mono."""
+
+
+@dataclasses.dataclass(frozen=True)
+class TranscriptPreviewResult:
+    """The ``result`` of an interim frame carrying the utterance's current
+    interim transcript.
+
+    uRun's voice-agent endpoint can surface its interim transcript of the
+    user's utterance in progress as a replaceable caption: each revision
+    REPLACES the previous interim transcript (never appends to it), the
+    utterance's completed transcript is the authoritative final text, and
+    a preview is display-only — it never enters the conversation or the
+    agent's context. An :class:`InterimTranscriptionFrame` whose ``result``
+    is this marker carries one such revision: ``text`` is the whole
+    hypothesis so far, ``rev`` counts the hypothesis updates within the
+    utterance identified by ``start_ms`` (the utterance's start on the
+    audio clock, so a new utterance starts a new revision count), and
+    ``item_id`` is ``None`` — a preview belongs to no conversation item.
+    """
+
+    item_id: str | None
+    rev: int
+    start_ms: int
+
 
 # The floor version's ``Response`` model requires every field the current
 # version treats as optional: on the floor, a ``response.done``/``response.created``
@@ -171,12 +197,25 @@ class _ServerEventAdapter:
       WARNING for a terminal verdict, which the server follows by closing
       the socket.
 
+    - The ``urun.transcript_preview`` vendor events (the display-preview
+      opt-in's server side) have no model on any supported Pipecat
+      version, so the parent's loop cannot see them; each one is validated
+      here and handed to the service's preview handler to forward as a
+      frame. A malformed one is dropped — an additive display event must
+      never be fatal. An ``error`` event answering the opt-in itself (an
+      older endpoint's ``unknown_event``, or a session with no transcript
+      lane) is swallowed: the parent treats error events as fatal and
+      would otherwise end the session over a purely optional feature.
+
     Everything else passes through untouched.
     """
 
-    def __init__(self, websocket: Any, on_session_event: Any = None):
+    def __init__(
+        self, websocket: Any, on_session_event: Any = None, on_transcript_preview: Any = None
+    ):
         self._websocket = websocket
         self._on_session_event = on_session_event
+        self._on_transcript_preview = on_transcript_preview
         # Output items whose transcript already arrived as streamed deltas.
         # uRun's production endpoint sends only ``response.output_audio_transcript.done``
         # for an item — no deltas at all — and the parent dispatches only the
@@ -213,9 +252,48 @@ class _ServerEventAdapter:
                 message = await self._websocket.recv()
             except ConnectionClosedOK:
                 raise StopAsyncIteration
+            if await self._maybe_forward_preview(message):
+                continue
             adapted = self._adapt(message)
             if adapted is not None:
                 return adapted
+
+    async def _maybe_forward_preview(self, message: str) -> bool:
+        """Route one ``urun.transcript_preview`` server event to the service.
+
+        Returns whether the message was a preview event (consumed here —
+        the parent's parser has no model for the type on any supported
+        Pipecat version). The handler runs before the next socket read, so
+        a preview never lands after the turn it belongs to.
+        """
+        try:
+            raw = json.loads(message)
+        except ValueError:
+            return False
+        if not isinstance(raw, dict) or raw.get("type") != "urun.transcript_preview":
+            return False
+        text = raw.get("text")
+        rev = raw.get("rev")
+        start_ms = raw.get("start_ms", 0)
+        if (
+            not isinstance(text, str)
+            or isinstance(rev, bool)
+            or not isinstance(rev, int)
+            or isinstance(start_ms, bool)
+            or not isinstance(start_ms, int)
+        ):
+            logger.warning(f"dropping malformed transcript preview event: {message[:120]}")
+            return True
+        if self._on_transcript_preview is None:
+            logger.debug("ignoring transcript preview event: the session did not opt in")
+            return True
+        try:
+            await self._on_transcript_preview(text=text, rev=rev, start_ms=start_ms)
+        except Exception as exc:
+            # A display event's consumer failing must never kill the
+            # receive loop — the session's audio and transcripts ride on.
+            logger.warning(f"transcript preview handler failed: {exc}")
+        return True
 
     def _adapt(self, message: str) -> str | None:
         """Return the event to dispatch, or ``None`` to drop it."""
@@ -230,6 +308,25 @@ class _ServerEventAdapter:
             # The legacy alias for output audio; the current event's name.
             raw["type"] = "response.output_audio.delta"
             kind = raw["type"]
+        if kind == "error":
+            # The opt-in's failure answer, swallowed: an older endpoint
+            # answers the unknown client event with ``unknown_event``, and a
+            # session without a transcript lane answers ``preview_unsupported``
+            # — both name the opt-in. The parent treats every other error
+            # event as fatal, and the session must survive a purely optional
+            # feature being refused: previews stay off and the transcription
+            # deltas flow as before.
+            error = raw.get("error")
+            if (
+                isinstance(error, dict)
+                and error.get("code") in ("unknown_event", "preview_unsupported")
+                and "urun.transcript_preview" in str(error.get("message", ""))
+            ):
+                logger.info(
+                    "the endpoint does not support the transcript preview opt-in; "
+                    "captions continue from the transcription deltas alone"
+                )
+                return None
         if kind == "response.output_audio_transcript.delta":
             # This item's transcript is streaming; its done event must not
             # synthesize a second copy.
@@ -374,6 +471,7 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
         model: str = DEFAULT_URUN_VOICE_MODEL,
         settings: Settings | None = None,
         session_events: Callable[[str, str | None], None] | None = None,
+        transcript_preview: bool = False,
         **kwargs,
     ):
         """Initialize the service.
@@ -396,6 +494,19 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
                 session still arrive as ``ErrorFrame`` s; this callback is
                 called synchronously from the service's receive task, so
                 it must not block.
+            transcript_preview: Opt in to the endpoint's interim
+                transcripts for the user's utterance in progress,
+                forwarded upstream as
+                :class:`InterimTranscriptionFrame` s whose ``result`` is a
+                :class:`TranscriptPreviewResult` — each revision replaces
+                the shown hypothesis, and the completed transcript remains
+                the authoritative final. The opt-in is a vendor client
+                event sent once the session connects; an endpoint that
+                does not know it answers with a swallowed error and the
+                session continues without previews. Requires the session's
+                input transcription to be configured — the preview rides
+                the transcript lane, so opting in without transcription
+                configures nothing.
 
         Raises:
             ValueError: No API key is available, or the resolved model —
@@ -431,6 +542,21 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
         # bursts, which would arrive at the session bursty instead of paced.
         self._voice_resampler = create_file_resampler()
         self._session_events = session_events
+        # The display-preview opt-in and its turn/revision state: the
+        # utterance the previews belong to (their shared ``start_ms``) and
+        # the last revision accepted for it, so a stale or reordered
+        # preview — one whose revision the utterance already superseded —
+        # is dropped instead of un-drawing newer text. The completed
+        # transcript resets both: the final text won, and the next
+        # utterance is a new display turn; the utterance that just
+        # completed is remembered so a straggling revision of it — a
+        # replayed event that would pass the revision test — cannot
+        # re-open the closed turn's display.
+        self._transcript_preview = transcript_preview
+        self._preview_turn_start: int | None = None
+        self._preview_last_rev = 0
+        self._preview_last_text: str | None = None
+        self._preview_done_turn: int | None = None
 
     async def _send_user_audio(self, frame: InputAudioRawFrame):
         """Send user audio at the session's 24 kHz mono, converting what differs.
@@ -468,12 +594,93 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
 
         The parent's receive loop parses every message and dispatches the
         modeled ones; the adapter sits between the socket and that loop.
+        When interim transcripts are opted in, the vendor client event goes
+        out right after the connect: the endpoint streams them only to a
+        session that asked for them, and an endpoint that does not know
+        the event answers with an error the adapter swallows.
         """
         await super()._connect()
         if self._websocket is not None:
             self._websocket = _ServerEventAdapter(
-                self._websocket, on_session_event=self._session_events
+                self._websocket,
+                on_session_event=self._session_events,
+                on_transcript_preview=(
+                    self._on_transcript_preview if self._transcript_preview else None
+                ),
             )
+            if self._transcript_preview:
+                await self._websocket.send(
+                    json.dumps({"type": "urun.transcript_preview", "enabled": True})
+                )
+
+    async def _on_transcript_preview(self, *, text: str, rev: int, start_ms: int) -> None:
+        """Forward one accepted display revision upstream as a frame.
+
+        The turn/revision state machine: a preview whose ``start_ms`` is
+        new opens the next display turn (revisions restart there), one
+        whose revision the utterance already superseded is stale and is
+        dropped, and one whose text the last accepted revision already
+        showed re-renders nothing (the revision still counts, so a later
+        change is never mistaken for stale). What survives pushes upstream
+        as an :class:`InterimTranscriptionFrame` marked with a
+        :class:`TranscriptPreviewResult` — display-only, like every
+        preview: nothing here touches the conversation, the agent's
+        context, or the committed transcripts.
+        """
+        if start_ms == self._preview_done_turn:
+            logger.debug(f"dropping transcript preview straggler of the turn at {start_ms} ms")
+            return
+        if start_ms != self._preview_turn_start:
+            self._preview_turn_start = start_ms
+            self._preview_last_rev = 0
+            self._preview_last_text = None
+            self._preview_done_turn = None
+        if rev <= self._preview_last_rev:
+            logger.debug(
+                f"dropping stale transcript preview (rev {rev} <= {self._preview_last_rev})"
+            )
+            return
+        self._preview_last_rev = rev
+        if text == self._preview_last_text:
+            return
+        self._preview_last_text = text
+        await self.push_frame(
+            InterimTranscriptionFrame(
+                text,
+                "",
+                time_now_iso8601(),
+                result=TranscriptPreviewResult(item_id=None, rev=rev, start_ms=start_ms),
+            ),
+            direction=FrameDirection.UPSTREAM,
+        )
+
+    def _reset_preview_state(self):
+        """Forget the current display turn: the completed transcript won.
+
+        The utterance that just completed is remembered as done — a
+        straggling revision of it cannot re-open its display. When no
+        previewed turn is open (the endpoint completed an utterance it
+        never previewed), the previously completed one stands: its
+        stragglers stay blocked, and a genuinely new utterance — a
+        ``start_ms`` the session has not completed — is unaffected.
+        """
+        if self._preview_turn_start is not None:
+            self._preview_done_turn = self._preview_turn_start
+        self._preview_turn_start = None
+        self._preview_last_rev = 0
+        self._preview_last_text = None
+
+    async def handle_evt_input_audio_transcription_completed(self, evt):
+        """Complete the user's transcript, and end its interim preview.
+
+        The completed transcript is the utterance's authoritative text, so
+        it wins over whatever the last preview showed: the preview state
+        resets here, and a straggling revision of the finished utterance
+        cannot un-draw the final. The parent's own handling (the
+        ``TranscriptionFrame`` commit) runs unchanged.
+        """
+        self._reset_preview_state()
+        await super().handle_evt_input_audio_transcription_completed(evt)
 
     async def _ws_send(self, message: dict):
         """Send a message, keeping ``session.update`` free of the model.

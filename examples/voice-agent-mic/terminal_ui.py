@@ -22,7 +22,7 @@ import unicodedata
 STATUS = {
     "connecting": "◌  Connecting…",
     "queued": "◌  Waiting for voice capacity…",
-    "ready": "●  Ready — speak now",
+    "ready": "●  Listening…",
     "listening": "●  Listening…",
     "replying": "◖  Agent replying",
     "ended": "○  Session ended",
@@ -145,8 +145,6 @@ class VoiceTerminal:
 
     def on_mic_signal(self):
         """The first non-silent mic audio: the user is speaking."""
-        if self._status_key not in ("replying", "ended"):
-            self._status_key = "listening"
         if not self._tty and not self._signal_note_printed:
             # The piped milestone means exactly this: a real mic signal.
             # The post-reply resting state re-enters "listening" without
@@ -275,7 +273,7 @@ class VoiceTerminal:
         self.on_agent_playout_ended()
 
     def on_user_caption(self, text: str, final: bool):
-        """The transcription session's interim or final user caption."""
+        """The voice session's interim or final transcription of the user."""
         text = _sanitize(text)
         if final:
             stripped = text.strip()
@@ -284,15 +282,6 @@ class VoiceTerminal:
             self._live_caption = None
         elif text.strip():
             self._live_caption = ("user", text, True)
-        self.refresh()
-
-    def on_caption_error(self, message: str):
-        """A caption-lane failure, isolated from the voice session.
-
-        The caption lane reports its own failures pre-labeled
-        ("captions: …"), so the note shows them verbatim.
-        """
-        self.note(_sanitize(message))
         self.refresh()
 
     def error(self, message: str):

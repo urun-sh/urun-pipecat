@@ -24,9 +24,11 @@ from loguru import logger
 from pipecat.frames.frames import (
     ErrorFrame,
     InputAudioRawFrame,
+    InterimTranscriptionFrame,
     LLMFullResponseEndFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
+    TranscriptionFrame,
     TTSAudioRawFrame,
     TTSTextFrame,
 )
@@ -41,6 +43,7 @@ from websockets.http11 import Response
 from urun_pipecat import (
     DEFAULT_URUN_VOICE_MODEL,
     URUN_REALTIME_URL,
+    TranscriptPreviewResult,
     UrunRealtimeVoiceService,
 )
 from urun_pipecat.voice import (
@@ -62,6 +65,11 @@ SILENCE_CHUNK = b"\x00\x00" * 192
 TURN_AUDIO = bytes([255, 128, 0, 127]) * 12
 TURN_TEXT_DELTAS = ["Hello", " there"]
 TURN_TEXT = "".join(TURN_TEXT_DELTAS)
+
+# A scripted user turn's input transcription, as the endpoint emits it when
+# the session's input transcription is configured: interim deltas while the
+# user speaks, then the completed transcript.
+INPUT_TEXT = "What is two plus three?"
 
 
 async def _wait_until(predicate, tries: int = 20, delay: float = 0.05) -> None:
@@ -100,6 +108,16 @@ class FakeUrunVoiceServer:
     - The turn streams the server VAD events, the output audio deltas (the
       legacy alias when ``legacy_alias`` is set), the output audio transcript
       deltas, and ``response.done`` with usage.
+    - When a ``session.update`` configured input transcription (the GA
+      ``session.audio.input.transcription`` object), the turn also streams
+      the user turn's input transcription: interim deltas, then a
+      ``conversation.item.input_audio_transcription.completed`` — twice for
+      ``input_transcript_mode = "final_twice"`` — shaped by
+      ``input_transcript_mode``. Without the config the endpoint transcribes
+      nothing, so no such event is sent. An update whose transcription names
+      a model other than the bound one is refused with a typed error and no
+      ``session.updated`` — the endpoint transcribes with the model the
+      session was dialed with.
     - An unmodeled event before the turn when ``inject_unknown`` is set —
       the capacity-admission event a consumer must survive.
     - A typed error event before the turn when ``pending_error`` is set.
@@ -135,6 +153,34 @@ class FakeUrunVoiceServer:
         self.turns_emitted = 0
         self.response_creates = 0
         self.closed = False
+        # Input transcription, as the client configured it: ``transcription``
+        # is None until a session.update arrives, then the
+        # ``session.audio.input.transcription`` object it carried verbatim
+        # (``{}`` when the client enabled transcription without naming a
+        # model); ``transcription_configured`` is that presence as a bool.
+        # Turns emit the user's input transcription only once it is True.
+        self.transcription_config: dict | None = None
+        self.transcription_configured: bool | None = None
+        # How the input transcription is delivered: interim deltas then the
+        # final (the common shape), a final with no deltas, a repeated final
+        # (what a duplicate must not double), deltas with no final (a turn
+        # the endpoint never completed), or nothing.
+        self.input_transcript_mode = "deltas_then_final"
+        # Every input transcription event the fake has sent, so a test can
+        # prove the endpoint transcribed nothing.
+        self.input_transcription_events = 0
+        # The display-preview opt-in: every ``urun.transcript_preview``
+        # client event the session sent (recorded even when unsupported),
+        # whether the fake speaks the feature at all, the scripted preview
+        # revisions a turn emits once a session opted in, and one straggler
+        # event sent AFTER the turn's completed transcript. A scripted turn
+        # carries its revisions in ``turns[i]["previews"]`` instead.
+        self.preview_opt_ins: list[dict] = []
+        self.supports_preview = True
+        self.preview_enabled = False
+        self.preview_script: list[dict] | None = None
+        self.preview_straggler: dict | None = None
+        self.preview_events_sent = 0
         self._server = None
         self._connections = []
         self._silent_streak = 0
@@ -195,7 +241,28 @@ class FakeUrunVoiceServer:
                             "must not name one",
                         )
                     else:
+                        audio = session.get("audio") or {}
+                        transcription = (audio.get("input") or {}).get("transcription")
+                        if (
+                            isinstance(transcription, dict)
+                            and "model" in transcription
+                            and transcription["model"] != self.model
+                        ):
+                            # The session transcribes with the model it was
+                            # bound to at upgrade time: an update naming a
+                            # different transcription model is refused, never
+                            # silently honored — what production does with the
+                            # config a consumer must not send.
+                            await self._refuse_update(
+                                websocket,
+                                "input_audio_transcription.model",
+                                f"\"{transcription['model']}\" doesn't match bound "
+                                f"model {self.model}",
+                            )
+                            continue
                         self.session_updates.append(event)
+                        self.transcription_config = transcription
+                        self.transcription_configured = transcription is not None
                         await websocket.send(
                             json.dumps(
                                 {
@@ -209,6 +276,31 @@ class FakeUrunVoiceServer:
                     audio = base64.b64decode(event["audio"])
                     self.appended_audio.append(audio)
                     await self._emit_turn(websocket, audio)
+                elif kind == "urun.transcript_preview":
+                    # The display-preview opt-in, recorded whenever it
+                    # arrives. A fake that speaks the feature flips the
+                    # flag; one that predates the feature answers
+                    # unknown_event, like the older adapter does.
+                    self.preview_opt_ins.append(event)
+                    if self.supports_preview:
+                        self.preview_enabled = event.get("enabled") is True
+                    else:
+                        await websocket.send(
+                            json.dumps(
+                                {
+                                    "type": "error",
+                                    "event_id": "srv_preview_unknown_event",
+                                    "error": {
+                                        "type": "invalid_request_error",
+                                        "code": "unknown_event",
+                                        "message": (
+                                            f"event type {kind} is not supported by this adapter"
+                                        ),
+                                        "param": None,
+                                    },
+                                }
+                            )
+                        )
                 elif kind == "response.create":
                     # The client asked for a generation itself. The example
                     # never does during a turn; a test asserts that.
@@ -256,6 +348,8 @@ class FakeUrunVoiceServer:
                 }
             )
         )
+        await self._emit_previews(websocket, item_id, self.preview_script)
+        await self._emit_input_deltas(websocket, item_id)
         await websocket.send(
             json.dumps(
                 {
@@ -266,6 +360,7 @@ class FakeUrunVoiceServer:
                 }
             )
         )
+        await self._emit_input_final(websocket, item_id)
         await websocket.send(
             json.dumps(
                 {
@@ -371,6 +466,8 @@ class FakeUrunVoiceServer:
                 }
             )
         )
+        await self._emit_previews(websocket, item_id, spec.get("previews"))
+        await self._emit_input_deltas(websocket, item_id, text=spec.get("input_transcript"))
         await websocket.send(
             json.dumps(
                 {
@@ -381,6 +478,7 @@ class FakeUrunVoiceServer:
                 }
             )
         )
+        await self._emit_input_final(websocket, item_id, text=spec.get("input_transcript"))
         await websocket.send(
             json.dumps(
                 {
@@ -446,6 +544,111 @@ class FakeUrunVoiceServer:
                 }
             )
         )
+
+    async def _emit_previews(self, websocket, item_id: str, script) -> None:
+        """Emit one user turn's scripted interim transcripts.
+
+        Only when the session opted in. Each step is a replacement
+        revision the endpoint streams while the user speaks:
+        ``{"start_ms": int, "rev": int, "text": str}`` — the utterance's
+        whole hypothesis so far, sent in scripted order (a test scripts a
+        stale or repeated revision by listing one).
+        """
+        if not self.preview_enabled or not script:
+            return
+        for step in script:
+            self.preview_events_sent += 1
+            await websocket.send(
+                json.dumps(
+                    {
+                        "type": "urun.transcript_preview",
+                        "event_id": f"srv_preview_{item_id}_{step['rev']}",
+                        "start_ms": step.get("start_ms", 0),
+                        "rev": step["rev"],
+                        "text": step["text"],
+                    }
+                )
+            )
+
+    async def _emit_input_deltas(
+        self, websocket, item_id: str, text: str | None = None
+    ) -> None:
+        """Stream one user turn's interim transcription deltas.
+
+        Only when the client configured input transcription, and only in the
+        modes that carry deltas. The turn's text is split into three
+        fragments — the endpoint's interims are fragments of the turn's
+        text, not running totals — unless the turn spec named one.
+        """
+        if not self.transcription_configured or self.input_transcript_mode not in (
+            "deltas_then_final",
+            "deltas_no_final",
+        ):
+            return
+        text = INPUT_TEXT if text is None else text
+        step = max(1, -(-len(text) // 3))
+        for index in range(0, len(text), step):
+            self.input_transcription_events += 1
+            await websocket.send(
+                json.dumps(
+                    {
+                        "type": "conversation.item.input_audio_transcription.delta",
+                        "event_id": f"srv_input_delta_{item_id}_{index}",
+                        "item_id": item_id,
+                        "content_index": 0,
+                        "delta": text[index : index + step],
+                    }
+                )
+            )
+
+    async def _emit_input_final(
+        self, websocket, item_id: str, text: str | None = None
+    ) -> None:
+        """Emit one user turn's completed input transcription.
+
+        Only when the client configured input transcription, and only in the
+        modes that carry a final — once for the common shapes, twice for
+        ``final_twice`` so a duplicate final has a consumer to meet.
+        """
+        if not self.transcription_configured or self.input_transcript_mode not in (
+            "deltas_then_final",
+            "final_only",
+            "final_twice",
+        ):
+            return
+        text = INPUT_TEXT if text is None else text
+        finals = 2 if self.input_transcript_mode == "final_twice" else 1
+        for attempt in range(finals):
+            self.input_transcription_events += 1
+            await websocket.send(
+                json.dumps(
+                    {
+                        "type": "conversation.item.input_audio_transcription.completed",
+                        "event_id": f"srv_input_final_{item_id}_{attempt}",
+                        "item_id": item_id,
+                        "content_index": 0,
+                        "transcript": text,
+                    }
+                )
+            )
+        if self.preview_straggler is not None and self.preview_enabled:
+            # A straggling preview revision for the utterance whose
+            # transcript just completed — a replayed event the consumer
+            # must not re-open the closed display turn with. Sent only
+            # after a completed transcript actually went out.
+            self.preview_events_sent += 1
+            step = self.preview_straggler
+            await websocket.send(
+                json.dumps(
+                    {
+                        "type": "urun.transcript_preview",
+                        "event_id": f"srv_preview_straggler_{item_id}",
+                        "start_ms": step.get("start_ms", 0),
+                        "rev": step["rev"],
+                        "text": step["text"],
+                    }
+                )
+            )
 
     async def _refuse_update(self, websocket, param: str, message: str) -> None:
         error = {
@@ -896,10 +1099,14 @@ class TestWire:
 
         # The session was configured over the wire, exactly once, without a
         # model — the fake refuses an update naming one, so the fact this
-        # update was accepted proves the strip happened.
+        # update was accepted proves the strip happened. The defaults add
+        # no audio config either: without one the endpoint transcribes
+        # nothing, which is the voice-only shape.
         (update,) = voice_server.session_updates
         assert update["type"] == "session.update"
         assert "model" not in update["session"]
+        assert "audio" not in update["session"]
+        assert voice_server.transcription_configured is False
 
         # The audio reached the server continuously, silence included.
         assert voice_server.appended_audio == [AUDIO_CHUNK]
@@ -1151,6 +1358,468 @@ class TestWire:
         # The closed socket surfaced loudly, never silence.
         errors = [f for f in up if isinstance(f, ErrorFrame)]
         assert errors, "the closed session must surface as an ErrorFrame, never silence"
+
+    async def test_input_transcription_rides_the_session_and_flows_upstream(self, voice_server):
+        # The GA input-transcription config rides the parent's session
+        # properties onto the wire, and the endpoint's transcription of the
+        # user's speech comes back upstream: interim deltas, then the
+        # completed transcript once.
+        from pipecat.services.openai.realtime.events import (
+            AudioConfiguration,
+            AudioInput,
+            InputAudioTranscription,
+            SessionProperties,
+        )
+
+        # The model-free empty config: the session transcribes with the model
+        # it is bound to, so the update must not name one — Pipecat's field
+        # default is OpenAI's ``gpt-realtime-whisper``, which the endpoint
+        # refuses. ``model_construct`` skips that default; validation cannot
+        # produce it on any supported version (the field is a plain string).
+        transcription = InputAudioTranscription.model_construct(model=None)
+        service = UrunRealtimeVoiceService(
+            api_key=voice_server.api_key,
+            base_url=voice_server.url,
+            settings=UrunRealtimeVoiceService.Settings(
+                session_properties=SessionProperties(
+                    audio=AudioConfiguration(input=AudioInput(transcription=transcription))
+                )
+            ),
+        )
+        # A silent lead gives the session update time to land before the
+        # first append triggers the turn, so the fake knows transcription
+        # is configured when it transcribes.
+        down, up = await run_test(
+            service,
+            frames_to_send=[
+                SleepFrame(sleep=0.3),
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+            pipeline_params=PipelineParams(audio_in_sample_rate=24000),
+            start_timeout=5.0,
+        )
+
+        # The config reached the wire inside the session update — the GA
+        # ``session.audio.input.transcription`` object — as the model-free
+        # empty object, and named no session model.
+        (update,) = voice_server.session_updates
+        assert update["session"]["audio"]["input"]["transcription"] == {}
+        assert "model" not in update["session"]["audio"]["input"]["transcription"]
+        assert "model" not in update["session"]
+        assert voice_server.transcription_config == {}
+        assert voice_server.transcription_configured is True
+
+        # The user's turn came back upstream: the deltas as interim frames
+        # (fragments, joined = the whole turn) and the completed transcript
+        # as one final frame.
+        interims = [f for f in up if isinstance(f, InterimTranscriptionFrame)]
+        assert "".join(f.text for f in interims) == INPUT_TEXT
+        finals = [f for f in up if isinstance(f, TranscriptionFrame)]
+        assert [f.text for f in finals] == [INPUT_TEXT]
+        assert all(f.result.item_id == "item1" for f in interims + finals)
+
+        # The agent's side of the session is unchanged.
+        audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
+        assert [f.audio for f in audio_frames] == [TURN_AUDIO]
+        assert not any(isinstance(f, ErrorFrame) for f in up)
+
+    async def test_a_transcription_model_mismatch_is_refused(self, voice_server):
+        # Pipecat's default transcription config names OpenAI's
+        # ``gpt-realtime-whisper``; the endpoint transcribes with the model
+        # the session is bound to, so it refuses the mismatch with a typed
+        # error — what production did to the config this example used to
+        # send. The fake must catch it too, never silence.
+        from pipecat.services.openai.realtime.events import (
+            AudioConfiguration,
+            AudioInput,
+            InputAudioTranscription,
+            SessionProperties,
+        )
+
+        service = UrunRealtimeVoiceService(
+            api_key=voice_server.api_key,
+            base_url=voice_server.url,
+            settings=UrunRealtimeVoiceService.Settings(
+                session_properties=SessionProperties(
+                    audio=AudioConfiguration(
+                        input=AudioInput(transcription=InputAudioTranscription())
+                    )
+                )
+            ),
+        )
+        down, up = await run_test(
+            service,
+            frames_to_send=[
+                SleepFrame(sleep=0.3),
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+            pipeline_params=PipelineParams(audio_in_sample_rate=24000),
+            start_timeout=5.0,
+        )
+        # The update was refused: never applied, never answered.
+        assert voice_server.session_updates == []
+        assert voice_server.transcription_configured is None
+        # The refusal surfaced loudly, naming the mismatched config.
+        errors = [f for f in up if isinstance(f, ErrorFrame)]
+        assert any(
+            "input_audio_transcription.model" in (f.error or "")
+            and "bound model" in (f.error or "")
+            for f in errors
+        ), [f.error for f in errors]
+        # The refusal ended the session: the turn never played.
+        assert not any(isinstance(f, TTSAudioRawFrame) for f in down)
+
+
+class TestTranscriptPreview:
+    """The display-preview opt-in: the vendor event on the wire, the
+    adapter's routing of the server side, and the service's turn/revision
+    state machine — each revision REPLACES the shown hypothesis, stale and
+    replayed revisions are dropped, and the completed transcript wins."""
+
+    def _transcription_settings(self):
+        from pipecat.services.openai.realtime.events import (
+            AudioConfiguration,
+            AudioInput,
+            InputAudioTranscription,
+            SessionProperties,
+        )
+
+        # The model-free empty config, as the input-transcription tests
+        # build it: the session transcribes with the model it is bound to.
+        transcription = InputAudioTranscription.model_construct(model=None)
+        return UrunRealtimeVoiceService.Settings(
+            session_properties=SessionProperties(
+                audio=AudioConfiguration(input=AudioInput(transcription=transcription))
+            )
+        )
+
+    # -- the adapter in isolation -------------------------------------------
+
+    @staticmethod
+    def _preview(rev: int, text: str, start_ms: int = 0) -> dict:
+        """One preview event in the vendor's wire shape."""
+        return {
+            "type": "urun.transcript_preview",
+            "event_id": f"e{rev}",
+            "start_ms": start_ms,
+            "rev": rev,
+            "text": text,
+        }
+
+    @staticmethod
+    def _is_preview(frame) -> bool:
+        """Whether the frame is an interim carrying a preview revision."""
+        return isinstance(frame, InterimTranscriptionFrame) and isinstance(
+            frame.result, TranscriptPreviewResult
+        )
+
+    async def test_a_preview_event_reaches_the_handler_never_the_parent(self):
+        seen = []
+
+        async def handler(**kw):
+            seen.append(kw)
+
+        adapter = _ServerEventAdapter(None, on_transcript_preview=handler)
+        consumed = await adapter._maybe_forward_preview(json.dumps(self._preview(2, "hello", 40)))
+        assert consumed is True
+        assert seen == [{"text": "hello", "rev": 2, "start_ms": 40}]
+
+    async def test_a_malformed_preview_is_dropped_never_fatal(self):
+        seen = []
+
+        async def handler(**kw):
+            seen.append(kw)
+
+        adapter = _ServerEventAdapter(None, on_transcript_preview=handler)
+        for bad in (
+            {"type": "urun.transcript_preview", "event_id": "e", "rev": 1},
+            {"type": "urun.transcript_preview", "event_id": "e", "rev": "2", "text": "x"},
+            {"type": "urun.transcript_preview", "event_id": "e", "rev": True, "text": "x"},
+            {"type": "urun.transcript_preview", "event_id": "e", "rev": 1, "text": 42},
+            {
+                "type": "urun.transcript_preview",
+                "event_id": "e",
+                "rev": 1,
+                "text": "x",
+                "start_ms": "soon",
+            },
+        ):
+            assert await adapter._maybe_forward_preview(json.dumps(bad)) is True
+        assert seen == []
+
+    async def test_an_unwanted_preview_is_dropped(self):
+        adapter = _ServerEventAdapter(None)
+        consumed = await adapter._maybe_forward_preview(
+            json.dumps({"type": "urun.transcript_preview", "event_id": "e", "rev": 1, "text": "x"})
+        )
+        assert consumed is True
+
+    async def test_a_failing_preview_handler_cannot_kill_the_loop(self):
+        async def broken(**kw):
+            raise RuntimeError("display blew up")
+
+        adapter = _ServerEventAdapter(None, on_transcript_preview=broken)
+        consumed = await adapter._maybe_forward_preview(
+            json.dumps({"type": "urun.transcript_preview", "event_id": "e", "rev": 1, "text": "x"})
+        )
+        assert consumed is True
+
+    def test_the_opt_in_refusal_is_swallowed_but_other_errors_are_not(self):
+        adapter = _ServerEventAdapter(None)
+        for code in ("unknown_event", "preview_unsupported"):
+            message = f"event type urun.transcript_preview is not supported ({code})"
+            refused = adapter._adapt(
+                json.dumps(
+                    {
+                        "type": "error",
+                        "event_id": "e",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "code": code,
+                            "message": message,
+                            "param": None,
+                        },
+                    }
+                )
+            )
+            assert refused is None
+        # An error that does not name the opt-in rides through untouched —
+        # only the preview feature's own refusals are absorbed.
+        other = adapter._adapt(
+            json.dumps(
+                {
+                    "type": "error",
+                    "event_id": "e",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "unknown_event",
+                        "message": "event type session.ping is not supported by this adapter",
+                        "param": None,
+                    },
+                }
+            )
+        )
+        assert other is not None
+
+    # -- the service end to end ---------------------------------------------
+
+    async def test_the_opt_in_rides_the_connect_and_revisions_replace_upstream(self, voice_server):
+        voice_server.preview_script = [
+            {"start_ms": 0, "rev": 1, "text": "What is"},
+            {"start_ms": 0, "rev": 2, "text": "What is two plus"},
+            {"start_ms": 0, "rev": 3, "text": "What is two plus three?"},
+        ]
+        service = UrunRealtimeVoiceService(
+            api_key=voice_server.api_key,
+            base_url=voice_server.url,
+            settings=self._transcription_settings(),
+            transcript_preview=True,
+        )
+        down, up = await run_test(
+            service,
+            frames_to_send=[
+                SleepFrame(sleep=0.3),
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+            pipeline_params=PipelineParams(audio_in_sample_rate=24000),
+            start_timeout=5.0,
+        )
+
+        # The opt-in went out on the wire exactly once, enabled.
+        assert voice_server.preview_opt_ins == [
+            {"type": "urun.transcript_preview", "enabled": True}
+        ]
+        assert voice_server.preview_enabled is True
+
+        # Each revision arrived as its own interim frame, marked as a
+        # preview: the whole hypothesis, in order, replacing — never a
+        # fragment of a running total.
+        previews = [
+            f
+            for f in up
+            if self._is_preview(f)
+        ]
+        assert [(f.text, f.result.rev, f.result.start_ms, f.result.item_id) for f in previews] == [
+            ("What is", 1, 0, None),
+            ("What is two plus", 2, 0, None),
+            ("What is two plus three?", 3, 0, None),
+        ]
+
+        # The plain transcription deltas still flow beside the previews,
+        # and the completed transcript commits once, as before.
+        deltas = [
+            f
+            for f in up
+            if isinstance(f, InterimTranscriptionFrame) and not self._is_preview(f)
+        ]
+        assert "".join(f.text for f in deltas) == INPUT_TEXT
+        finals = [f for f in up if isinstance(f, TranscriptionFrame)]
+        assert [f.text for f in finals] == [INPUT_TEXT]
+        assert not any(isinstance(f, ErrorFrame) for f in up)
+        assert any(isinstance(f, TTSAudioRawFrame) for f in down)
+
+    async def test_stale_and_unchanged_revisions_are_dropped(self, voice_server):
+        voice_server.preview_script = [
+            {"start_ms": 0, "rev": 1, "text": "first"},
+            {"start_ms": 0, "rev": 2, "text": "first"},  # unchanged: no re-render
+            {"start_ms": 0, "rev": 3, "text": "second"},
+            {"start_ms": 0, "rev": 2, "text": "third"},  # stale: already superseded
+        ]
+        service = UrunRealtimeVoiceService(
+            api_key=voice_server.api_key,
+            base_url=voice_server.url,
+            settings=self._transcription_settings(),
+            transcript_preview=True,
+        )
+        _, up = await run_test(
+            service,
+            frames_to_send=[
+                SleepFrame(sleep=0.3),
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+            pipeline_params=PipelineParams(audio_in_sample_rate=24000),
+            start_timeout=5.0,
+        )
+        previews = [
+            f
+            for f in up
+            if self._is_preview(f)
+        ]
+        assert [(f.text, f.result.rev) for f in previews] == [("first", 1), ("second", 3)]
+
+    async def test_a_new_utterance_restarts_the_revisions(self, voice_server):
+        # Two turns: the second's revisions restart at 1 — a new utterance
+        # is a new display turn, so its first revision is not mistaken for
+        # the previous utterance's stale one.
+        voice_server.turns = [
+            {"input_transcript": "one", "previews": [{"start_ms": 0, "rev": 1, "text": "one"}]},
+            {"input_transcript": "two", "previews": [{"start_ms": 900, "rev": 1, "text": "two"}]},
+        ]
+        service = UrunRealtimeVoiceService(
+            api_key=voice_server.api_key,
+            base_url=voice_server.url,
+            settings=self._transcription_settings(),
+            transcript_preview=True,
+        )
+        _, up = await run_test(
+            service,
+            frames_to_send=[
+                SleepFrame(sleep=0.3),
+                # Turn one fires on the first loud append; enough silence
+                # between appends lets the second loud one fire turn two.
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                InputAudioRawFrame(audio=SILENCE_CHUNK, sample_rate=24000, num_channels=1),
+                InputAudioRawFrame(audio=SILENCE_CHUNK, sample_rate=24000, num_channels=1),
+                InputAudioRawFrame(audio=SILENCE_CHUNK, sample_rate=24000, num_channels=1),
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+            pipeline_params=PipelineParams(audio_in_sample_rate=24000),
+            start_timeout=5.0,
+        )
+        assert voice_server.turns_emitted == 2
+        previews = [
+            f
+            for f in up
+            if self._is_preview(f)
+        ]
+        assert [(f.text, f.result.rev, f.result.start_ms) for f in previews] == [
+            ("one", 1, 0),
+            ("two", 1, 900),
+        ]
+
+    async def test_a_straggler_after_the_completed_transcript_is_dropped(self, voice_server):
+        voice_server.preview_script = [{"start_ms": 0, "rev": 1, "text": "during"}]
+        voice_server.preview_straggler = {"start_ms": 0, "rev": 2, "text": "late"}
+        service = UrunRealtimeVoiceService(
+            api_key=voice_server.api_key,
+            base_url=voice_server.url,
+            settings=self._transcription_settings(),
+            transcript_preview=True,
+        )
+        _, up = await run_test(
+            service,
+            frames_to_send=[
+                SleepFrame(sleep=0.3),
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+            pipeline_params=PipelineParams(audio_in_sample_rate=24000),
+            start_timeout=5.0,
+        )
+        # The completed transcript won: the replayed revision of the
+        # finished utterance never re-opens its display turn.
+        previews = [
+            f
+            for f in up
+            if self._is_preview(f)
+        ]
+        assert [(f.text, f.result.rev) for f in previews] == [("during", 1)]
+        finals = [f for f in up if isinstance(f, TranscriptionFrame)]
+        assert [f.text for f in finals] == [INPUT_TEXT]
+
+    async def test_an_endpoint_without_the_feature_keeps_the_session_alive(self, voice_server):
+        # An endpoint that predates the opt-in answers unknown_event — a
+        # fatal error event for the parent's loop, so the adapter must
+        # swallow exactly that answer and carry on with plain captions.
+        voice_server.supports_preview = False
+        service = UrunRealtimeVoiceService(
+            api_key=voice_server.api_key,
+            base_url=voice_server.url,
+            settings=self._transcription_settings(),
+            transcript_preview=True,
+        )
+        down, up = await run_test(
+            service,
+            frames_to_send=[
+                SleepFrame(sleep=0.3),
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+            pipeline_params=PipelineParams(audio_in_sample_rate=24000),
+            start_timeout=5.0,
+        )
+        assert len(voice_server.preview_opt_ins) == 1
+        assert not any(isinstance(f, ErrorFrame) for f in up), [
+            f.error for f in up if isinstance(f, ErrorFrame)
+        ]
+        deltas = [f for f in up if isinstance(f, InterimTranscriptionFrame)]
+        assert "".join(f.text for f in deltas) == INPUT_TEXT
+        finals = [f for f in up if isinstance(f, TranscriptionFrame)]
+        assert [f.text for f in finals] == [INPUT_TEXT]
+        assert any(isinstance(f, TTSAudioRawFrame) for f in down)
+
+    async def test_no_opt_in_without_transcript_preview(self, voice_server):
+        # Not opted in: no vendor event goes out, and a rogue server's
+        # preview events reach no consumer — the session runs exactly as
+        # without the feature.
+        voice_server.preview_enabled = True
+        voice_server.preview_script = [{"start_ms": 0, "rev": 1, "text": "rogue"}]
+        service = UrunRealtimeVoiceService(
+            api_key=voice_server.api_key,
+            base_url=voice_server.url,
+            settings=self._transcription_settings(),
+        )
+        _, up = await run_test(
+            service,
+            frames_to_send=[
+                SleepFrame(sleep=0.3),
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+            pipeline_params=PipelineParams(audio_in_sample_rate=24000),
+            start_timeout=5.0,
+        )
+        assert voice_server.preview_opt_ins == []
+        assert not any(
+            self._is_preview(f) for f in up
+        )
+        deltas = [f for f in up if isinstance(f, InterimTranscriptionFrame)]
+        assert "".join(f.text for f in deltas) == INPUT_TEXT
 
 
 class TestClosure:

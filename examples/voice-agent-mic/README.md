@@ -27,9 +27,9 @@ pip install "urun-pipecat[mic]"
 python -m urun_pipecat.examples.mic --check-mic
 ```
 
-The `mic` extra installs PyAudio (Pipecat's local speaker transport),
-sounddevice, whose macOS and Windows wheels bundle PortAudio, and the ONNX
-runtime the captions' Silero VAD runs on. From a checkout instead, install
+The `mic` extra installs PyAudio (Pipecat's local speaker transport) and
+sounddevice, whose macOS and Windows wheels bundle PortAudio. From a
+checkout instead, install
 the package editable and run the script:
 
 ```sh
@@ -76,28 +76,33 @@ The session renders in the terminal as a scrolling transcript under one
 status line, replaced in place as the session moves:
 
 ```
-●  Ready — speak now        the session is configured and capture is streaming
 ◌  Waiting for voice capacity…   the dial is queued at the endpoint
-●  Listening…               your mic signal is reaching the session
+●  Listening…               the session is configured and capture is streaming
 ◖  Agent replying           the agent's reply is playing
 ○  Session ended            the bounded session is over
 ```
 
-"Ready" means both sides: the backend session configured *and* the mic
-streaming. Below the status line, what was said appears as captions:
+You can speak as soon as “Listening…” appears; silence counts as capture.
+Below the status line, what was said appears as captions:
 
 - **User captions are on by default.** What you say appears as a grey line
   that replaces itself in place while you speak, then commits as a normal
-  line when the transcription finalizes. They come from a **second
-  inference session** — see the cost note below. If the transcription
-  endpoint refuses the session — a payment/quota `402`, an auth `401` —
-  captions disable on the first refusal: one short notice explains it, the
-  voice session continues untouched, and nothing retries.
-- **If the transcription endpoint falls behind real time** — slower than
-  you speak for long enough — the caption lane drops mic chunks instead
-  of banking them: one notice reports the shortfall, captions catch up
-  when the endpoint does, and no more than about ten seconds of audio is
-  ever queued between the capture and the endpoint.
+  line when the transcription finalizes. They come from the **voice session
+  itself**: the session is configured for input transcription, so the same
+  connection transcribes your speech and delivers it as interim deltas
+  while you talk and one completed transcript per turn. No second session,
+  no second connection, no captured audio sent anywhere twice.
+- **The live preview rides the same session when the endpoint offers it.**
+  With captions on, the service also asks for the endpoint's
+  display-only transcript previews: the ASR's current hypothesis for the
+  open utterance, delivered as a replaceable update — never appended — so
+  the grey line tracks your speech even before the endpoint emits any
+  interim delta, and a finished utterance's last preview never reopens
+  after its transcript commits. Previews are display-only: they never
+  enter the conversation history or the agent's context. Pass
+  `--no-preview` to keep the plain delta captions only; an endpoint
+  without preview support answers the opt-in with an error the example
+  ignores, and everything else runs unchanged.
 - **The agent's text appears when the endpoint sends a transcript.** uRun's
   endpoint may deliver it streamed or as one final block; both display. If
   a reply carries no transcript at all, the turn shows "audio only" rather
@@ -107,26 +112,25 @@ streaming. Below the status line, what was said appears as captions:
   transcript never closes the turn while the reply is still playing.
 - Errors from the pipeline print verbatim as they arrive.
 
-`--no-captions` is the **voice-only latency baseline**: it skips the
-caption session entirely — no STT service is constructed, no second
-connection is dialed, and no captured audio is mirrored to it. The voice
-session, its readiness, the agent's transcript, and the speaker playback
-are unaffected; only the user captions are gone.
+`--no-captions` is the **voice-only latency baseline**: the session update
+carries no transcription config, so the endpoint transcribes nothing and no
+user captions render. The voice session, its readiness, the agent's
+transcript, and the speaker playback are unaffected; only the user captions
+are gone. `--no-preview` keeps the captions but drops only the live
+hypothesis previews, leaving the delta-driven captions as they were before
+previews existed.
 
-**Cost note:** with captions on, the example runs two inference sessions
-over the same capture — the `voice-agent` speech-to-speech session, plus a
-realtime transcription session (the package's default STT model) for your
-captions. Your microphone audio is therefore sent twice, and both sessions
-bill their own usage; `--no-captions` runs the single voice session.
+**Cost note:** with captions on, the voice session also transcribes your
+speech — one session, one connection, and its transcription adds usage to
+the same session's bill. `--no-captions` runs the session without input
+transcription.
 
 ## Logs and piped output
 
 Logs are quiet by default: the terminal carries the session's state, so
-Pipecat's per-frame logging stays off — including the caption lane's own
-STT diagnostics, which would otherwise interleave with the redraw; the
-lane reports what matters through its caption notice instead. The voice
-session's diagnostics still reach the console. Pass `--debug` to restore
-the full log stream, caption lane included (expect it to interleave with
+Pipecat's per-frame logging stays off — it would otherwise interleave with
+the redraw. The voice session's diagnostics still reach the console. Pass
+`--debug` to restore the full log stream (expect it to interleave with
 the live status line).
 
 On a terminal every line the UI draws — status, captions, notes — is

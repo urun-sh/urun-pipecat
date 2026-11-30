@@ -80,7 +80,13 @@ the model from the `session.update` it sends afterwards — the bound session
 refuses an update naming one. The endpoint does its own turn detection: the
 pipeline sends whatever audio arrives, silence included, resampled to the
 session's 24 kHz mono PCM (`URUN_VOICE_SAMPLE_RATE`) when the transport
-captures at another rate.
+captures at another rate. Pass `transcript_preview=True` to also receive
+the transcription model's live hypothesis of the open utterance as
+replaceable preview frames (`InterimTranscriptionFrame` with a
+`TranscriptPreviewResult` result): display-only revisions of the current
+line, dropped once the utterance's transcript commits, never appended and
+never part of the conversation history. Off by default; an endpoint
+without the feature ignores the opt-in and the session runs unchanged.
 
 ```python
 from urun_pipecat import UrunRealtimeVoiceService
@@ -121,7 +127,7 @@ Optional extras:
 | --- | --- | --- |
 | *(none)* | the package alone | using the services in your own pipeline |
 | `[example]` | the `daily` and `silero` Pipecat extras the shipped examples need | running `urun_pipecat.examples.*` |
-| `[mic]` | PyAudio, sounddevice on non-Linux, and the Silero VAD runtime (ONNX) on top of the core package | the voice-agent microphone example (`python -m urun_pipecat.examples.mic`) — a terminal transcript UI with user captions on by default (`--no-captions` runs voice-only) |
+| `[mic]` | PyAudio and sounddevice on non-Linux on top of the core package | the voice-agent microphone example (`python -m urun_pipecat.examples.mic`) — a terminal transcript UI with user captions on by default (`--no-captions` runs voice-only, `--no-preview` drops the live hypothesis preview) |
 | `[dev]` | pytest and the test doubles | working on the package itself |
 
 ## Quickstart
@@ -362,7 +368,7 @@ python -m urun_pipecat.examples.recorded input-24k.wav
 pip install "urun-pipecat[mic]"
 python -m urun_pipecat.examples.mic --check-mic   # keyless two-second capture check
 python -m urun_pipecat.examples.mic               # a 60-second voice session
-python -m urun_pipecat.examples.mic --no-captions # the same, voice-only (no caption session)
+python -m urun_pipecat.examples.mic --no-captions # the same, voice-only (no input transcription)
 ```
 
 ## Models

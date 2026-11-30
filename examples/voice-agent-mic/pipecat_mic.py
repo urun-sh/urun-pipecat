@@ -13,10 +13,10 @@ deltas and a ``TranscriptionFrame`` final — the user captions. No second
 inference session, no second connection: the voice-only ``--no-captions``
 run simply omits the transcription config from the session update.
 
-With captions on, the run also opts into the endpoint's replaceable
-speech-in-progress hypothesis (``--no-preview`` declines): while the user
-speaks, the interim caption shows the whole current hypothesis, each
-revision replacing the last, and the completed transcript still commits
+With captions on, the run also opts into the endpoint's interim
+transcripts (``--no-preview`` declines): while the user speaks, the
+interim caption shows the whole current hypothesis, each revision
+replacing the last, and the completed transcript still commits
 the turn as before. The preview is display-only — it never enters the
 conversation.
 
@@ -420,8 +420,8 @@ def build_pipeline(
     input transcription on (the default) or off — the ``--no-captions``
     voice-only baseline sends no transcription config and gets no user
     captions; ``user_previews`` opts the session into the endpoint's
-    replaceable speech-in-progress hypothesis (the default, captions
-    only — the preview rides the transcript lane); ``on_session_event``
+    interim transcripts (the default, captions only — the preview rides
+    the transcript lane); ``on_session_event``
     receives the voice session's queued/ready/failed status.
     """
     transport = MicSpeakerTransport(mic, speaker)
@@ -510,8 +510,8 @@ def main():
         "--no-preview",
         action="store_true",
         help=(
-            "Captions from the completed transcripts alone: decline the endpoint's"
-            " replaceable speech-in-progress hypothesis (implied by --no-captions)"
+            "Captions from the completed transcripts alone: decline the"
+            " endpoint's interim transcripts (implied by --no-captions)"
         ),
     )
     parser.add_argument(

@@ -42,11 +42,12 @@ URUN_VOICE_SAMPLE_RATE = 24000
 
 @dataclasses.dataclass(frozen=True)
 class TranscriptPreviewResult:
-    """The ``result`` of an interim frame carrying a display preview.
+    """The ``result`` of an interim frame carrying the utterance's current
+    interim transcript.
 
-    uRun's voice-agent endpoint can surface its speech-in-progress
-    hypothesis for the user's current utterance as a replaceable caption:
-    each revision REPLACES the shown hypothesis (never appends to it), the
+    uRun's voice-agent endpoint can surface its interim transcript of the
+    user's utterance in progress as a replaceable caption: each revision
+    REPLACES the previous interim transcript (never appends to it), the
     utterance's completed transcript is the authoritative final text, and
     a preview is display-only — it never enters the conversation or the
     agent's context. An :class:`InterimTranscriptionFrame` whose ``result``
@@ -493,9 +494,9 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
                 session still arrive as ``ErrorFrame`` s; this callback is
                 called synchronously from the service's receive task, so
                 it must not block.
-            transcript_preview: Opt in to the endpoint's replaceable
-                speech-in-progress hypothesis for the user's current
-                utterance, forwarded upstream as
+            transcript_preview: Opt in to the endpoint's interim
+                transcripts for the user's utterance in progress,
+                forwarded upstream as
                 :class:`InterimTranscriptionFrame` s whose ``result`` is a
                 :class:`TranscriptPreviewResult` — each revision replaces
                 the shown hypothesis, and the completed transcript remains
@@ -593,10 +594,10 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
 
         The parent's receive loop parses every message and dispatches the
         modeled ones; the adapter sits between the socket and that loop.
-        When the display preview is opted in, the vendor client event goes
-        out right after the connect: the endpoint streams the hypothesis
-        only to a session that asked for it, and an endpoint that does not
-        know the event answers with an error the adapter swallows.
+        When interim transcripts are opted in, the vendor client event goes
+        out right after the connect: the endpoint streams them only to a
+        session that asked for them, and an endpoint that does not know
+        the event answers with an error the adapter swallows.
         """
         await super()._connect()
         if self._websocket is not None:
@@ -670,7 +671,7 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
         self._preview_last_text = None
 
     async def handle_evt_input_audio_transcription_completed(self, evt):
-        """Complete the user's transcript, and end its display preview.
+        """Complete the user's transcript, and end its interim preview.
 
         The completed transcript is the utterance's authoritative text, so
         it wins over whatever the last preview showed: the preview state

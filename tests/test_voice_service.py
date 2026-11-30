@@ -546,7 +546,7 @@ class FakeUrunVoiceServer:
         )
 
     async def _emit_previews(self, websocket, item_id: str, script) -> None:
-        """Emit one user turn's scripted display previews.
+        """Emit one user turn's scripted interim transcripts.
 
         Only when the session opted in. Each step is a replacement
         revision the endpoint streams while the user speaks:

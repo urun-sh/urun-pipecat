@@ -369,6 +369,13 @@ pip install "urun-pipecat[mic]"
 python -m urun_pipecat.examples.mic --check-mic   # keyless two-second capture check
 python -m urun_pipecat.examples.mic               # a 60-second voice session
 python -m urun_pipecat.examples.mic --no-captions # the same, voice-only (no input transcription)
+
+# Or serve the same voice-agent pipeline to a browser over RTVI: a
+# single-client WebSocket bot any RTVI client can dial. The paired browser
+# client — `@pipecat-ai/client-js` over the WebSocket transport — lives in
+# the [examples repository](https://github.com/urun-sh/examples), app
+# `rtvi-voice-client`.
+python -m urun_pipecat.examples.rtvi_ws --port 8765
 ```
 
 ## Models
@@ -385,7 +392,14 @@ The package requires **Python 3.11+** (CI tests 3.11, 3.12, and 3.13) and
 is tested with [pipecat-ai](https://pypi.org/project/pipecat-ai/)
 **1.11.0** (the minimum) and **1.17.0** (current at the time of testing),
 via `pipecat-ai[openai]`; the example also needs the `daily` and `silero`
-extras. The dependency is pinned `>=1.11.0,<2.0`.
+extras. The dependency is pinned `>=1.11.0,<2.0`. A pipeline built on these
+services speaks [RTVI](https://docs.pipecat.ai/client/introduction) when it is
+fronted by a Pipecat transport bot — the shipped WebSocket bot
+(`urun_pipecat.examples.rtvi_ws`, run by the `rtvi-voice-client` example in the
+[uRun examples repository](https://github.com/urun-sh/examples)) is driven by
+the [@pipecat-ai client SDKs](https://docs.pipecat.ai/client-sdk/introduction);
+the same pipeline behind any other RTVI-capable transport is reachable the
+same way.
 
 The test suite runs offline, against local fakes of uRun's lanes, and is
 run against both versions:

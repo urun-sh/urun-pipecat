@@ -148,6 +148,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   synthesizes the delta event the parent's TTS text path expects, in
   order, so the transcript reaches the pipeline once whether the
   endpoint streams deltas, sends only the final block, or both.
+- `urun_pipecat.examples.rtvi_ws`: the voice-agent pipeline served to one
+  browser client at a time over a WebSocket bot — Pipecat's default RTVI
+  support fronts the same `UrunRealtimeVoiceService` session, so the
+  `@pipecat-ai` client SDKs (the paired `rtvi-voice-client` example in the
+  uRun examples repository among them) dial it, send mic audio, and receive
+  the reply audio and both transcripts. A test client speaks the client SDK's
+  wire against a local fake of the voice-agent endpoint; the endpoint's
+  replaceable transcript previews are deliberately not opted into, because
+  RTVI user-transcription partials are deltas and cannot carry the preview's
+  replace-whole-text semantics.
 - `urun_pipecat.examples.foundational`: a single-file Daily voice pipeline
   (Silero VAD, uRun LLM, `UrunSTTService`, and `UrunTTSService`), with the
   chat/speech base URL, the realtime base URL, and every model selectable

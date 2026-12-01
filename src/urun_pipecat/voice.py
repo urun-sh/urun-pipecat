@@ -217,11 +217,12 @@ class _ServerEventAdapter:
         self._on_session_event = on_session_event
         self._on_transcript_preview = on_transcript_preview
         # Output items whose transcript already arrived as streamed deltas.
-        # uRun's production endpoint sends only ``response.output_audio_transcript.done``
-        # for an item — no deltas at all — and the parent dispatches only the
-        # delta event, so a done without a delta is rewritten into one; the
-        # item ids that already streamed keep their done untouched, so a
-        # delta-plus-done stream never doubles its text.
+        # The wire streams an item's spoken text as
+        # ``response.output_audio_transcript.delta`` pieces and ends the item
+        # with its ``.done``. The parent dispatches only the delta event, so a
+        # done-only server's done is rewritten into one; the item ids that
+        # already streamed keep their done untouched, so a delta-plus-done
+        # stream never doubles its text.
         self._transcript_delta_items: set[str] = set()
         # Adapted messages waiting to be returned ahead of the next recv, in
         # order: a synthesized transcript delta must reach the parent before
@@ -381,15 +382,15 @@ class _ServerEventAdapter:
 
         The parent's receive loop pushes transcript text only from
         ``response.output_audio_transcript.delta`` events; its ``.done``
-        branch does not exist. uRun's endpoint, however, sends a done-only
-        transcript — no deltas — so the complete text would otherwise never
-        reach the pipeline as text. A done carrying nonempty text for an
-        item that streamed no deltas is therefore rewritten into one delta
-        event holding the full text, and the original done still passes
-        through after it. An empty done is passed untouched: there is no
-        text, and fabricating a placeholder would be worse than showing
-        none. An item that already streamed deltas is untouched too — its
-        text is already out, and re-sending the transcript would double it.
+        branch does not exist. The wire streams the text as deltas and ends
+        the item with its done, but a done-only server is a case the adapter
+        handles: a done carrying nonempty text for an item that streamed no
+        deltas is rewritten into one delta event holding the full text, and
+        the original done still passes through after it. An empty done is
+        passed untouched: there is no text, and fabricating a placeholder
+        would be worse than showing none. An item that already streamed
+        deltas is untouched too — its text is already out, and re-sending
+        the transcript would double it.
         """
         transcript = done.get("transcript")
         item = done.get("item_id")

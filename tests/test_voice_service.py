@@ -385,10 +385,10 @@ class FakeUrunVoiceServer:
             )
         )
         # The transcript's wire shape: streamed deltas (the common case),
-        # a done-only transcript carrying the whole text at once (what
-        # production traces show), deltas followed by a done that repeats
-        # them (which must never double the text), or a done with nothing
-        # in it (the audio-only case). uRun has been seen sending each.
+        # a done-only transcript carrying the whole text at once (a
+        # done-only server), deltas followed by a done that repeats them
+        # (which must never double the text), or a done with nothing in it
+        # (the audio-only case).
         mode = self.transcript_mode
         if mode in ("deltas", "delta_plus_done"):
             for index, delta in enumerate(TURN_TEXT_DELTAS):
@@ -770,10 +770,11 @@ class TestAdapter:
 
     # -- done-only transcripts ----------------------------------------------
     #
-    # uRun's endpoint sends an item's transcript as
-    # ``response.output_audio_transcript.done`` only, and the parent
-    # dispatches only the ``.delta`` event, so a done without deltas is
-    # rewritten into one; deltas keep their done untouched.
+    # The wire streams an item's transcript as
+    # ``response.output_audio_transcript.delta`` pieces and ends the item with
+    # its ``.done``. A done-only server is the fallback: because the parent
+    # dispatches only the ``.delta`` event, a done without deltas is rewritten
+    # into one; deltas keep their done untouched.
 
     def _adapter(self):
         return _ServerEventAdapter(None)

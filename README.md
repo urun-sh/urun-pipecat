@@ -1,31 +1,60 @@
 # urun-pipecat
 
-[uRun](https://urun.sh) services for [Pipecat](https://pipecat.ai) — build
-voice agents and pipelines on uRun's OpenAI-compatible inference endpoint:
-an LLM service, streaming speech-to-text, speech synthesis, a combined
-speech-to-speech service, and a wrapper that colocates a whole voice
-pipeline onto one speech-to-speech session.
+[uRun](https://urun.sh) services for [Pipecat](https://pipecat.ai) — build voice agents and pipelines on uRun's OpenAI-compatible inference endpoint.
 
-`UrunLLMService` extends Pipecat's `OpenAILLMService` to work with
-`https://inference.urun.sh/v1`:
+## Contents
 
-- **OpenAI-compatible chat completions** — streaming, tools, structured
-  output, all through the endpoint's `/v1/chat/completions` lane.
-- **Reasoning as thought frames** — reasoning-capable uRun models stream
-  reasoning on the delta's `reasoning_content` field (never inside
-  `content`). The service maps it to `LLMThoughtStartFrame` /
-  `LLMThoughtTextFrame` / `LLMThoughtEndFrame`, so reasoning is available to
-  observers and logging without being sent to TTS.
-- **Loud authentication** — a uRun API key is required at construction
-  (argument or `URUN_API_KEY`); a missing key fails immediately, not on the
-  first request.
+- [Get started](#get-started)
+- [What it provides](#what-it-provides)
+- [Usage](#usage)
+- [Three ways to run a voice pipeline](#three-ways-to-run-a-voice-pipeline)
+- [Colocated voice pipelines](#colocated-voice-pipelines)
+- [Environment variables](#environment-variables)
+- [Running the examples](#running-the-examples)
+- [Models](#models)
+- [Version compatibility](#version-compatibility)
+- [Troubleshooting](#troubleshooting)
+- [Release notes and license](#release-notes-and-license)
 
-`UrunTTSService` is a thin wrapper over Pipecat's `OpenAITTSService` for
-uRun's `/v1/audio/speech` lane (24 kHz mono PCM16): the same defaults
-(endpoint, API-key handling, `qwen3-tts-customvoice:bf16`, voice "Ryan",
-24 kHz) and any voice string — uRun validates voices server-side against
-the model's published list and answers a `400` naming the accepted set, so
-the client does not duplicate the list.
+## Get started
+
+Talk to a voice agent from your terminal — speech in through your microphone, spoken reply back out. Python 3.11+.
+
+Install the package with the `mic` extra (sounddevice on macOS and Windows,
+whose wheels bundle PortAudio; on Linux, capture and playback go through the
+PipeWire command-line tools):
+
+```bash
+pip install "urun-pipecat[mic]"
+```
+
+Authenticate with a uRun API key from the [uRun console](https://console.urun.sh/settings/api-keys):
+
+```bash
+export URUN_API_KEY="urun_sk_..."
+```
+
+Run the demo:
+
+```bash
+python -m urun_pipecat.examples.mic
+```
+
+Wear headphones, wait for the status line to show `●  Listening…`, and speak. The session renders as a scrolling transcript: what you say appears as a grey line that commits when your turn ends, the agent's reply appears as text while its speech plays, and the session ends after 60 seconds (`○  Session ended`). Pick a mic with `--check-mic` first if capture fails; it runs a two-second keyless capture check.
+
+On Linux, the mic and the speaker run through PipeWire — make `pw-record`, `pw-play`, and `pw-dump` available on your PATH (`pipewire-bin` on Ubuntu). See the [mic example's README](examples/voice-agent-mic/README.md) for platform details and flags.
+
+## What it provides
+
+An LLM service, streaming speech-to-text, speech synthesis, a combined speech-to-speech service, and a wrapper that colocates a whole voice pipeline onto one speech-to-speech session. One runtime dependency: `pipecat-ai[openai]>=1.11,<2`.
+
+`UrunLLMService` extends Pipecat's `OpenAILLMService` to work with `https://inference.urun.sh/v1`:
+
+- **OpenAI-compatible chat completions** — streaming, tools, structured output, all through the endpoint's `/v1/chat/completions` lane.
+- **Reasoning as thought frames** — reasoning-capable uRun models stream reasoning on the delta's `reasoning_content` field (never inside `content`). The service maps it to `LLMThoughtStartFrame` / `LLMThoughtTextFrame` / `LLMThoughtEndFrame`, so reasoning is available to observers and logging without being sent to TTS.
+- **Loud authentication** — a uRun API key is required at construction (argument or `URUN_API_KEY`); a missing key fails immediately, not on the first request.
+
+`UrunTTSService` is a thin wrapper over Pipecat's `OpenAITTSService` for uRun's `/v1/audio/speech` lane (24 kHz mono PCM16): the same defaults (endpoint, API-key handling, `qwen3-tts-customvoice:bf16`, voice "Ryan", 24 kHz) and any voice string — uRun validates voices server-side against the model's published list and answers a `400` naming the accepted set.
 
 ```python
 from urun_pipecat import UrunTTSService
@@ -33,34 +62,9 @@ from urun_pipecat import UrunTTSService
 tts = UrunTTSService()  # uses URUN_API_KEY from the environment
 ```
 
-`UrunSTTService` extends Pipecat's `OpenAIRealtimeSTTService` for uRun's
-realtime transcription session (`wss://inference.urun.sh/v1/realtime`):
-streaming interim and final transcript frames, the same loud API-key
-handling, and the default model `nemotron-3.5-asr:fp16`. uRun binds the
-session to its model at WebSocket upgrade time, so the service appends
-`&model=...` to the session URL at connect time and strips the model
-from the session configuration it sends afterwards (the bound session
-refuses an update naming one). The session offers no server-side turn
-detection yet, so the service requires the pipeline's local VAD
-(e.g. Silero), which drives the audio-buffer commits.
+`UrunSTTService` extends Pipecat's `OpenAIRealtimeSTTService` for uRun's realtime transcription session (`wss://inference.urun.sh/v1/realtime`): streaming interim and final transcript frames, the same loud API-key handling, and the default model `nemotron-3.5-asr:fp16`. uRun binds the session to its model at WebSocket upgrade time, so the service appends `&model=...` to the session URL at connect time and strips the model from the session configuration it sends afterwards. The session offers no server-side turn detection, so the pipeline's local VAD (e.g. Silero) drives the audio-buffer commits — finals arrive at utterance boundaries rather than continuously, and interim text between boundaries is not durable.
 
-Final transcripts are commit-driven: the server finalizes a turn only
-when the client commits the buffer, so finals arrive at utterance
-boundaries — each local-VAD stop, and input end — rather than
-continuously, and interim text between boundaries is not durable. The
-service holds audio back until the session is configured (appending
-before the session update would lock the session out of
-transcription), so an utterance that starts immediately after the
-pipeline starts still produces its final. A final committed at input
-end races the connection teardown and may not be observed without an
-error, so a pipeline that must observe every final should end input
-on a VAD-stop boundary.
-
-The service also exposes `consumed_audio_seconds`: the audio it has
-actually handed to the endpoint, counting sends that completed — the
-input task's direct sends and the held-back audio the configuration
-drain delivers. A feeder can subtract it from what it pushed to know
-how much of its audio is still queued and bound that backlog.
+The service also exposes `consumed_audio_seconds`: the audio it has actually handed to the endpoint, counting sends that completed. A feeder can subtract it from what it pushed to know how much of its audio is still queued and bound that backlog.
 
 ```python
 from urun_pipecat import UrunSTTService
@@ -68,25 +72,7 @@ from urun_pipecat import UrunSTTService
 stt = UrunSTTService()  # uses URUN_API_KEY from the environment
 ```
 
-`UrunRealtimeVoiceService` extends Pipecat's `OpenAIRealtimeLLMService` for
-uRun's combined `voice-agent` realtime session
-(`wss://inference.urun.sh/v1/realtime?model=voice-agent`): one
-speech-to-speech session that takes the user's speech continuously and
-returns the agent's speech and transcript. The model rides the connect URL
-(uRun binds the session to it at upgrade time), so the session keeps the
-model it was dialed with — a runtime settings delta that changes the model
-is not applied, and the parent logs it as unsupported. The service strips
-the model from the `session.update` it sends afterwards — the bound session
-refuses an update naming one. The endpoint does its own turn detection: the
-pipeline sends whatever audio arrives, silence included, resampled to the
-session's 24 kHz mono PCM (`URUN_VOICE_SAMPLE_RATE`) when the transport
-captures at another rate. Pass `transcript_preview=True` to also receive
-the transcription model's live hypothesis of the open utterance as
-replaceable preview frames (`InterimTranscriptionFrame` with a
-`TranscriptPreviewResult` result): display-only revisions of the current
-line, dropped once the utterance's transcript commits, never appended and
-never part of the conversation history. Off by default; an endpoint
-without the feature ignores the opt-in and the session runs unchanged.
+`UrunRealtimeVoiceService` extends Pipecat's `OpenAIRealtimeLLMService` for uRun's combined `voice-agent` realtime session (`wss://inference.urun.sh/v1/realtime?model=voice-agent`): one speech-to-speech session that takes the user's speech continuously and returns the agent's speech and transcript. The model rides the connect URL — the session keeps the model it was dialed with. The endpoint does its own turn detection: the pipeline sends whatever audio arrives, resampled to the session's 24 kHz mono PCM when the transport captures at another rate. Pass `transcript_preview=True` to also receive the transcription model's live hypothesis of the open utterance as replaceable preview frames — display-only, never part of the conversation history. Off by default; an endpoint without the feature ignores the opt-in and the session runs unchanged.
 
 ```python
 from urun_pipecat import UrunRealtimeVoiceService
@@ -98,71 +84,6 @@ pipeline = Pipeline([transport.input(), service, transport.output()])
 A headset conversation with it, no room needed, is the
 [local microphone example](examples/voice-agent-mic/README.md).
 
-Maintained by [uRun](https://urun.sh). See the
-[uRun docs](https://docs.urun.sh) for the inference API reference.
-
-## Installation
-
-The package needs **Python 3.11+** (tested on 3.11, 3.12, and 3.13) and
-installs a single runtime dependency: `pipecat-ai[openai]>=1.11,<2`.
-
-The first release is not on PyPI yet. Until it is published, install from
-a checkout:
-
-```bash
-git clone https://github.com/urun-sh/urun-pipecat
-pip install "./urun-pipecat"
-```
-
-Once published, the same install works from the package name — with
-[uv](https://docs.astral.sh/uv/) as usual:
-
-```bash
-pip install urun-pipecat        # or: uv add urun-pipecat
-```
-
-Optional extras:
-
-| Extra | Adds | For |
-| --- | --- | --- |
-| *(none)* | the package alone | using the services in your own pipeline |
-| `[example]` | the `daily` and `silero` Pipecat extras the shipped examples need | running `urun_pipecat.examples.*` |
-| `[mic]` | sounddevice on non-Linux (its wheels bundle PortAudio) on top of the core package; Linux uses the PipeWire command-line tools instead — see the [mic example](examples/voice-agent-mic/README.md#platform-prerequisites) | the voice-agent microphone example (`python -m urun_pipecat.examples.mic`) — a terminal transcript UI with user captions on by default (`--no-captions` runs voice-only, `--no-preview` drops the live hypothesis preview) |
-| `[dev]` | pytest and the test doubles | working on the package itself |
-
-## Quickstart
-
-Run a complete voice conversation — speech in, transcript, answer, spoken
-reply back — with no room, microphone, or speaker. The recorded example
-speaks a WAV into the pipeline exactly like a user and writes the bot's
-reply back as audio:
-
-```bash
-git clone https://github.com/urun-sh/urun-pipecat
-cd urun-pipecat
-python -m venv .venv
-.venv/bin/pip install ".[example]"    # from PyPI once the first release is published
-
-export URUN_API_KEY="urun_sk_..."   # a uRun organization API key
-
-# Any spoken-audio question, converted to the strict input contract —
-# mono 16-bit 24 kHz PCM WAV:
-ffmpeg -i question.wav -ar 24000 -ac 1 -c:a pcm_s16le question-24k.wav
-
-.venv/bin/python -m urun_pipecat.examples.recorded question-24k.wav
-```
-
-The run prints each recognized user turn, the model's answers (with its
-reasoning, when the model streams it), and writes the bot's speech to
-`urun-bot-reply.wav` (change it with `-o`). The input contract is strict
-because the realtime transcription session expects it. The run ends when
-neither side has spoken for `--settle-secs` seconds (default 2) —
-counted from the last speech activity, not from pending work — so a
-deployment whose answer is slower than the settle window ends the run
-before the reply is spoken; raise `--settle-secs` for it.
-
-To talk to the bot live, in a Daily room, run the same pipeline as the
-[foundational example](#running-the-examples) instead.
 
 ## Usage
 
@@ -447,18 +368,52 @@ order, no custom processors between them), and the wrap happens before the
 `PipelineWorker` is constructed.
 
 **The recorded example rejects a WAV.** The input must be mono 16-bit
-24 kHz PCM WAV — convert with the `ffmpeg` command in the quickstart.
+24 kHz PCM WAV — convert with the `ffmpeg` command in the examples
+section.
 
 **Pipecat import errors.** The package needs
 `pipecat-ai[openai]>=1.11.0,<2.0`; older Pipecat 0.x/1.x versions are not
 supported.
 
-## Release notes
+**The mic example cannot capture.** See the
+[mic example's README](examples/voice-agent-mic/README.md) for the
+PipeWire/PortAudio prerequisites per platform, and run
+`python -m urun_pipecat.examples.mic --check-mic` for a keyless capture
+check.
 
-Release notes live in [CHANGELOG.md](CHANGELOG.md); the package is
-published to PyPI as
-[`urun-pipecat`](https://pypi.org/project/urun-pipecat/).
+## Release notes and license
 
-## License
+Maintained by [uRun](https://urun.sh). See the
+[uRun docs](https://docs.urun.sh) for the inference API reference. Release
+notes live in [CHANGELOG.md](CHANGELOG.md); the package is published to
+PyPI as [`urun-pipecat`](https://pypi.org/project/urun-pipecat/).
+BSD-2-Clause; see [LICENSE](LICENSE).
 
-BSD-2-Clause. See [LICENSE](LICENSE).
+## Installation
+
+The package needs **Python 3.11+** (tested on 3.11, 3.12, and 3.13) and
+installs a single runtime dependency: `pipecat-ai[openai]>=1.11,<2`.
+
+The first release is not on PyPI yet. Until it is published, install from
+a checkout:
+
+```bash
+git clone https://github.com/urun-sh/urun-pipecat
+pip install "./urun-pipecat"
+```
+
+Once published, the same install works from the package name — with
+[uv](https://docs.astral.sh/uv/) as usual:
+
+```bash
+pip install urun-pipecat        # or: uv add urun-pipecat
+```
+
+Optional extras:
+
+| Extra | Adds | For |
+| --- | --- | --- |
+| *(none)* | the package alone | using the services in your own pipeline |
+| `[example]` | the `daily` and `silero` Pipecat extras the shipped examples need | running `urun_pipecat.examples.*` |
+| `[mic]` | sounddevice on non-Linux (its wheels bundle PortAudio) on top of the core package; Linux uses the PipeWire command-line tools instead — see the [mic example](examples/voice-agent-mic/README.md#platform-prerequisites) | the voice-agent microphone example (`python -m urun_pipecat.examples.mic`) — a terminal transcript UI with user captions on by default (`--no-captions` runs voice-only, `--no-preview` drops the live hypothesis preview) |
+| `[dev]` | pytest and the test doubles | working on the package itself |

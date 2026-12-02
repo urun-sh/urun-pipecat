@@ -511,7 +511,7 @@ def main():
             # opt-in rides the transcript lane, so --no-captions implies it.
             await run_session(
                 mic,
-                speaker.output(),
+                speaker,
                 terminal=terminal,
                 user_captions=not args.no_captions,
                 user_previews=not args.no_preview,

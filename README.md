@@ -20,12 +20,12 @@
 
 Talk to a voice agent from your terminal — speech in through your microphone, spoken reply back out. Python 3.11+.
 
-Install the package with the `mic` extra (sounddevice on macOS and Windows,
-whose wheels bundle PortAudio; on Linux, capture and playback go through the
-PipeWire command-line tools):
+Install the package (sounddevice, the audio backend on macOS and Windows,
+comes with it — its wheels bundle PortAudio; on Linux, capture and playback
+go through the PipeWire command-line tools):
 
 ```bash
-pip install "urun-pipecat[mic]"
+pip install urun-pipecat
 ```
 
 Authenticate with a uRun API key from the [uRun console](https://console.urun.sh/settings/api-keys):
@@ -286,7 +286,7 @@ python -m urun_pipecat.examples.recorded input-24k.wav
 # Or talk to the combined voice-agent with your microphone and speakers
 # (real hardware, and the PipeWire/PortAudio prerequisites described in
 # the [mic example's README](examples/voice-agent-mic/README.md)):
-pip install "urun-pipecat[mic]"
+pip install urun-pipecat
 python -m urun_pipecat.examples.mic --check-mic   # keyless two-second capture check
 python -m urun_pipecat.examples.mic               # a 60-second voice session
 python -m urun_pipecat.examples.mic --no-captions # the same, voice-only (no input transcription)
@@ -392,7 +392,10 @@ BSD-2-Clause; see [LICENSE](LICENSE).
 ## Installation
 
 The package needs **Python 3.11+** (tested on 3.11, 3.12, and 3.13) and
-installs a single runtime dependency: `pipecat-ai[openai]>=1.11,<2`.
+installs two runtime dependencies: `pipecat-ai[openai]>=1.11,<2` and, on
+non-Linux, the `sounddevice` audio backend (on Linux, audio capture and
+playback go through the PipeWire command-line tools instead — a system
+package, not a pip one).
 
 The first release is not on PyPI yet. Until it is published, install from
 a checkout:
@@ -413,7 +416,7 @@ Optional extras:
 
 | Extra | Adds | For |
 | --- | --- | --- |
-| *(none)* | the package alone | using the services in your own pipeline |
+| *(none)* | the package, with the audio backend included: sounddevice on non-Linux (its wheels bundle PortAudio); Linux uses the PipeWire command-line tools instead — a system package, not a pip one — see the [mic example](examples/voice-agent-mic/README.md#platform-prerequisites) | using the services in your own pipeline, and the voice-agent microphone example (`python -m urun_pipecat.examples.mic`) — a terminal transcript UI with user captions on by default (`--no-captions` runs voice-only, `--no-preview` drops the live hypothesis preview) |
 | `[example]` | the `daily` and `silero` Pipecat extras the shipped examples need | running `urun_pipecat.examples.*` |
-| `[mic]` | sounddevice on non-Linux (its wheels bundle PortAudio) on top of the core package; Linux uses the PipeWire command-line tools instead — see the [mic example](examples/voice-agent-mic/README.md#platform-prerequisites) | the voice-agent microphone example (`python -m urun_pipecat.examples.mic`) — a terminal transcript UI with user captions on by default (`--no-captions` runs voice-only, `--no-preview` drops the live hypothesis preview) |
+| `[mic]` | nothing: sounddevice is already in the base install; the name stays as an alias for readers of the old README | the same `pip install "urun-pipecat[mic]"` commands from the previous README |
 | `[dev]` | pytest and the test doubles | working on the package itself |

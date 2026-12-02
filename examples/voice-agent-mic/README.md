@@ -20,20 +20,20 @@ application code never opens a WebSocket.
 
 ## Run it
 
-Install the package with the `mic` extra and run the example as a module:
+Install the package and run the example as a module:
 
 ```sh
-pip install "urun-pipecat[mic]"
+pip install urun-pipecat
 python -m urun_pipecat.examples.mic --check-mic
 ```
 
-The `mic` extra installs sounddevice, whose macOS and Windows wheels bundle
+The package installs sounddevice, whose macOS and Windows wheels bundle
 PortAudio — nothing to compile, nothing to install by hand. From a checkout
 instead, install the package editable and run the script:
 
 ```sh
 uv venv --clear .venv
-uv pip install --python .venv/bin/python -e ".[mic]"
+uv pip install --python .venv/bin/python -e .
 .venv/bin/python examples/voice-agent-mic/pipecat_mic.py --check-mic
 ```
 

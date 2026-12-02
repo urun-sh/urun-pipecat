@@ -25,7 +25,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   declared dependencies do not provide, so an example can no longer turn
   a clean `pip install` into a manual install step.
 
-## [0.1.0] — Unreleased
+## [0.1.0] — 2026-12-02
 
 ### Added
 

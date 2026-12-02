@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file. The format
 is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] — Unreleased
+
+### Fixed
+
+- The `mic` extra no longer pulls in PyAudio, so installing it needs no
+  compiler and no manual PortAudio setup: the microphone example plays
+  through `sounddevice` on macOS and Windows (whose wheels bundle
+  PortAudio) and through the PipeWire command-line tools on Linux — a
+  system package, not a pip one, as the example's README names. A clean
+  `pip install "urun-pipecat[mic]"` is the whole setup on every platform.
+
+### Added
+
+- The README opens with a quickstart: install with the `mic` extra, set
+  `URUN_API_KEY`, and run the microphone example from your terminal, so
+  the package page shows a working voice session before the service
+  reference.
+- A packaging test that fails when a shipped example imports anything the
+  declared dependencies do not provide, so an example can no longer turn
+  a clean `pip install` into a manual install step.
+
 ## [0.1.0] — Unreleased
 
 ### Added
@@ -179,4 +200,5 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Package skeleton (`pyproject.toml`, `src/` layout, `py.typed`), README,
   tests, and GitHub Actions CI (ruff + pytest on Python 3.11–3.13).
 
+[0.1.1]: https://github.com/urun-sh/urun-pipecat
 [0.1.0]: https://github.com/urun-sh/urun-pipecat

@@ -4,20 +4,21 @@ What a human runs after a release to prove the published artifact is the
 tested artifact. The release workflow already verifies the publish in CI;
 this is the independent check from outside, against the public registries.
 
-## Step 1 — create the release tag (human only)
+## Step 1 — create the release tag
 
-Create and push the `v*` tag on reviewed `main`, with the tag version
-matching `pyproject.toml` exactly (for example `v0.2.0`):
+Create and push the `v*` tag on the `main` head whose CI is green, with the
+tag version matching `pyproject.toml` exactly (for example `v0.2.0`);
+release.yaml asserts that equality:
 
 ```sh
-git tag -a v0.2.0 <reviewed-main-sha> -m "v0.2.0"
+git tag -a v0.2.0 <green-main-sha> -m "v0.2.0"
 git push origin v0.2.0
 ```
 
-No bot can do this step. The repository's `release tags` ruleset protects
-`v*` tag creation, update and deletion and its bypass list is empty, so no
-actor — automation included — can create or move a release tag outside
-repository rules. The push triggers the tag-driven release workflow.
+A bot can do this step. The repository's `release tags` ruleset protects
+`v*` tag creation, update and deletion, and the `urun-sandbox` GitHub App is
+on its bypass list, so that app can create a release tag through the API —
+no human is required. The push triggers the tag-driven release workflow.
 
 ## Step 2 — wait for the release workflow
 

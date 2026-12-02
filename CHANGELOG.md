@@ -6,6 +6,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [0.1.2] — Unreleased
 
+### Fixed
+
+- `python -m urun_pipecat.examples.mic` no longer crashes on launch with
+  `AttributeError: 'SpeakerOutput' object has no attribute 'output'`: the
+  entry point passed a method of the speaker transport instead of the
+  transport itself. A new test runs the example's `main()` with a synthetic
+  microphone and fails on the 0.1.1 code with exactly that error.
+
 ### Changed
 
 - The audio backend moved into the base install, so there is no extra step

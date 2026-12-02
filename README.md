@@ -127,7 +127,7 @@ Optional extras:
 | --- | --- | --- |
 | *(none)* | the package alone | using the services in your own pipeline |
 | `[example]` | the `daily` and `silero` Pipecat extras the shipped examples need | running `urun_pipecat.examples.*` |
-| `[mic]` | PyAudio and sounddevice on non-Linux on top of the core package | the voice-agent microphone example (`python -m urun_pipecat.examples.mic`) — a terminal transcript UI with user captions on by default (`--no-captions` runs voice-only, `--no-preview` drops the live hypothesis preview) |
+| `[mic]` | sounddevice on non-Linux (its wheels bundle PortAudio) on top of the core package; Linux uses the PipeWire command-line tools instead — see the [mic example](examples/voice-agent-mic/README.md#platform-prerequisites) | the voice-agent microphone example (`python -m urun_pipecat.examples.mic`) — a terminal transcript UI with user captions on by default (`--no-captions` runs voice-only, `--no-preview` drops the live hypothesis preview) |
 | `[dev]` | pytest and the test doubles | working on the package itself |
 
 ## Quickstart

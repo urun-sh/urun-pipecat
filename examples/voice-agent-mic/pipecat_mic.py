@@ -29,19 +29,19 @@ import argparse
 import asyncio
 import os
 import sys
-import tempfile
-from contextlib import contextmanager
 
 if __package__:
     # Shipped inside the wheel as urun_pipecat.examples.voice_agent_mic:
     # resolve the bundled picker by package name, so a stray top-level
     # `microphone` module (e.g. in the working directory) cannot shadow it.
     from .microphone import SAMPLE_RATE, MicrophoneError, MicStream, select_microphone
+    from .speaker import SpeakerOutput
     from .terminal_ui import VoiceTerminal
 else:
     # Run as a plain script from the example directory: the script's own
     # directory supplies the sibling module.
     from microphone import SAMPLE_RATE, MicrophoneError, MicStream, select_microphone
+    from speaker import SpeakerOutput
     from terminal_ui import VoiceTerminal
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
@@ -86,58 +86,7 @@ MIC_SIGNAL_PEAK = 300
 TRANSPORT_PARAMS = TransportParams(
     audio_in_enabled=True,
     audio_in_sample_rate=SAMPLE_RATE,
-    audio_out_enabled=True,
-    audio_out_sample_rate=SAMPLE_RATE,
 )
-
-# Chatter the PortAudio device probe writes to stderr while PyAudio
-# initializes: ALSA naming PCM plugins it cannot open, and JACK reporting
-# the server it does not find. The probe still succeeds and selects the
-# default device, so none of this is an error.
-_PORTAUDIO_PROBE_CHATTER = (
-    "ALSA lib ",
-    "Cannot connect to server socket err = ",
-    "Cannot connect to server request channel",
-    "JackShmReadWritePtr",
-    "jack server is not running or cannot be started",
-)
-
-
-@contextmanager
-def quiet_portaudio_probe():
-    """Keep PortAudio's device-probe chatter off the console.
-
-    ``PyAudio()`` enumerates the host's audio devices, and on Linux that
-    probe prints ALSA and JACK warnings straight to stderr. The warnings are
-    noise: the probe still succeeds and selects the default device. While
-    the probe runs, stderr is captured; afterwards only the lines the probe
-    is not known to write are replayed, so anything else still surfaces.
-    Real failures keep raising as Python exceptions regardless.
-    """
-    if not hasattr(os, "dup2"):
-        yield
-        return
-    captured = tempfile.TemporaryFile("w+b")
-    saved = os.dup(2)
-    try:
-        os.dup2(captured.fileno(), 2)
-        yield
-    finally:
-        os.dup2(saved, 2)
-        os.close(saved)
-        captured.seek(0)
-        noise = captured.read().decode(errors="replace")
-        captured.close()
-        # Filtering and replay live in the finally: replay must happen even
-        # when the probed initialization raises, so the diagnostics it
-        # captured still surface alongside the exception.
-        leftover = [
-            line
-            for line in noise.splitlines()
-            if line and not line.startswith(_PORTAUDIO_PROBE_CHATTER)
-        ]
-        if leftover:
-            os.write(2, ("\n".join(leftover) + "\n").encode())
 
 
 class MicInputTransport(BaseInputTransport):
@@ -189,7 +138,7 @@ class MicInputTransport(BaseInputTransport):
 
 
 class MicSpeakerTransport(BaseTransport):
-    """Local transport: Sense cheese mic capture, Pipecat speaker playback."""
+    """Local transport: Sense cheese mic capture, the example's speaker."""
 
     def __init__(self, mic: MicStream, speaker: FrameProcessor):
         super().__init__()
@@ -518,6 +467,13 @@ def main():
         "--debug", action="store_true", help="Show Pipecat and session logs (quiet by default)"
     )
     args = parser.parse_args()
+    if not args.check_mic and not os.environ.get("URUN_API_KEY"):
+        # The service demands its key at construction; demand it before the
+        # mic opens, so a missing key does not waste a capture session.
+        raise SystemExit(
+            "A conversation needs a uRun API key: set URUN_API_KEY "
+            "(--check-mic tests capture without one)."
+        )
     if not args.debug:
         # Quiet by default: the terminal carries the session's state, and
         # Pipecat's per-frame logging would garble the live status line.
@@ -543,19 +499,11 @@ def main():
                     if samples >= 2 * SAMPLE_RATE:
                         print(f"Captured {samples} samples; peak {peak}/32768. No URUN session opened.")
                         return
-            # Speaker playback is Pipecat's local audio output; imported here
-            # so the keyless check runs without it. Its PyAudio construction
-            # probes the host's devices; the probe's ALSA/JACK chatter is
-            # noise, not an error, so it stays off the console.
-            from pipecat.transports.local.audio import (
-                LocalAudioTransport,
-                LocalAudioTransportParams,
-            )
-
-            with quiet_portaudio_probe():
-                speaker = LocalAudioTransport(
-                    LocalAudioTransportParams(audio_out_enabled=True)
-                )
+            # Speaker playback runs through the example's own transport
+            # (sounddevice on macOS and Windows, pw-play on Linux): the
+            # speaker module imports its PortAudio support lazily, so the
+            # keyless check above runs without it.
+            speaker = SpeakerOutput()
             terminal = VoiceTerminal()
             # Captions are the voice session's own input transcription;
             # --no-captions runs the session without the transcription

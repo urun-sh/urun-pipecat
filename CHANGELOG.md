@@ -85,13 +85,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   three-processor pipeline (`transport.input()`, `UrunRealtimeVoiceService`,
   `transport.output()`) for a bounded session. While it runs, one concise
   line per milestone — mic streaming, mic signal, agent reply, the bounded
-  end, and any error frame — tells a quiet session apart from a dead one,
-  and PyAudio's ALSA/JACK device-probe chatter stays off the console. An
+  end, and any error frame — tells a quiet session apart from a dead one.
+  The speaker plays through the example's own Pipecat output transport —
+  `pw-play` on Linux, sounddevice (whose macOS and Windows wheels bundle
+  PortAudio) elsewhere — so a clean `pip install` needs no compiler and no
+  system PortAudio. An
   offline test runs the example's own wiring with a synthetic mic, a local
   fake session, and an in-memory sink, covering speech, silence with no
   reply, a failed dial, and shutdown. Running it takes the `mic` extra —
-  `pip install "urun-pipecat[mic]"` — plus the PipeWire or PortAudio OS
-  packages its README names.
+  `pip install "urun-pipecat[mic]"` — plus the PipeWire command-line tools
+  on Linux; its README names them.
 - The microphone example ships inside the wheel and runs as a module from
   any environment where the wheel is installed (an editable checkout keeps
   running the example by its script path, as its README documents):

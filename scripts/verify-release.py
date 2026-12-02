@@ -23,7 +23,9 @@ release workflow enforces:
 Output is machine-readable: one ``ok <check> <detail>`` or ``fail <check>
 <detail>`` line per check, then a final ``RESULT {json}`` line. Exit codes:
 ``0`` verified, ``1`` a named check failed, ``2`` a registry or tooling was
-unreachable — a network failure never prints a green line.
+unreachable or a check could not be verified — a network failure, a rejected
+credential, or an anonymous answer from a private-repository endpoint never
+prints a green line or a fabricated verdict.
 
 No network access in the test suite: tests inject the fetch and command
 seams; see tests/test_verify_release.py.
@@ -53,12 +55,15 @@ _WHEEL_SUFFIX = ".whl"
 
 
 class VerificationError(Exception):
-    """A named check failed. Exit code 1."""
+    """A named check failed. Exit code 1, or 2 when ``reason`` is
+    ``"cannot_verify"``: the check had no answer, so no verdict exists —
+    that must not read as the release being bad."""
 
-    def __init__(self, name, detail):
+    def __init__(self, name, detail, reason=None):
         super().__init__(f"{name}: {detail}")
         self.name = name
         self.detail = detail
+        self.reason = reason
 
 
 class RegistryUnreachable(Exception):
@@ -71,25 +76,71 @@ class RegistryUnreachable(Exception):
 
 
 class Check:
-    def __init__(self, name, status, detail):
+    def __init__(self, name, status, detail, reason=None):
         self.name = name
         self.status = status  # "ok" or "fail"
         self.detail = detail
+        self.reason = reason  # None, "present", "missing", or "cannot_verify"
 
     def as_dict(self):
-        return {"name": self.name, "status": self.status, "detail": self.detail}
+        payload = {"name": self.name, "status": self.status, "detail": self.detail}
+        if self.reason is not None:
+            payload["reason"] = self.reason
+        return payload
 
     def as_line(self):
         return f"{self.status} {self.name} {self.detail}"
+
+
+def github_token():
+    """A credential for the GitHub API: ``GH_TOKEN`` or ``GITHUB_TOKEN``
+    from the environment, else the token ``gh`` is signed in with. None
+    means the call would be anonymous — and a private repository then
+    answers 404 exactly like an absent release, so absence cannot be told
+    from invisibility."""
+    for variable in ("GH_TOKEN", "GITHUB_TOKEN"):
+        token = os.environ.get(variable)
+        if token:
+            return token
+    if shutil.which("gh"):
+        result = subprocess.run(
+            ["gh", "auth", "token"],
+            capture_output=True,
+            text=True,
+            timeout=HTTP_TIMEOUT,
+            check=False,
+        )
+        if result.returncode == 0:
+            token = (result.stdout or "").strip()
+            if token:
+                return token
+    return None
+
+
+def _authorization_header(url, token):
+    """The Authorization header value for a url, or no header.
+
+    The token goes only to GitHub hosts: the API and the release asset
+    downloads. The browser download endpoint honors it for personal access
+    tokens; GitHub App tokens are API-only, so with a credential the check
+    downloads assets from the API's octet-stream endpoint instead (see
+    _asset_download_url).
+    """
+    if token and url.startswith(("https://api.github.com/", "https://github.com/")):
+        return f"Bearer {token}"
+    return None
 
 
 def _fetch_bytes(url):
     """GET a url; 404 answers (not a network fault), other HTTP failures and
     connection problems raise RegistryUnreachable."""
     headers = {"User-Agent": USER_AGENT}
-    token = os.environ.get("GITHUB_TOKEN")
-    if token and url.startswith("https://api.github.com/"):
-        headers["Authorization"] = f"Bearer {token}"
+    authorization = _authorization_header(url, github_token())
+    if authorization:
+        headers["Authorization"] = authorization
+    if url.startswith("https://api.github.com/") and "/releases/assets/" in url:
+        # Without this the API serves the asset's JSON metadata, not bytes.
+        headers["Accept"] = "application/octet-stream"
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers),
                                     timeout=HTTP_TIMEOUT) as response:
@@ -121,6 +172,46 @@ def _fetch_json(url):
             f"unparseable JSON from {url}: {error}",
         ) from error
     return body
+
+
+def _fetch_release(url):
+    """GET a GitHub release payload as a three-way outcome.
+
+    Returns ``(outcome, body, detail)``: ``"present"`` (body is the JSON
+    payload), ``"missing"`` (a 404 from a call that carried a credential),
+    or ``"cannot_verify"`` (no credential, HTTP 401/403, or a network
+    failure — the check has no answer, so it must not judge the release).
+    Other HTTP failures raise RegistryUnreachable.
+    """
+    headers = {"User-Agent": USER_AGENT}
+    token = github_token()
+    authorization = _authorization_header(url, token)
+    if authorization:
+        headers["Authorization"] = authorization
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers),
+                                    timeout=HTTP_TIMEOUT) as response:
+            return "present", response.read(), ""
+    except urllib.error.HTTPError as error:
+        if error.code == 404 and token:
+            return "missing", None, f"GitHub answered 404 for {url} with a credential attached"
+        if error.code == 404:
+            return "cannot_verify", None, (
+                f"GitHub answered 404 for {url} without any credential; the "
+                "repository is private or the release is absent, and an "
+                "anonymous caller cannot tell which"
+            )
+        if error.code in (401, 403):
+            who = "the credential was rejected" if token else "no credential was sent"
+            return "cannot_verify", None, (
+                f"GitHub answered HTTP {error.code} for {url}: {who}"
+            )
+        raise RegistryUnreachable(
+            urllib.parse.urlsplit(url).netloc,
+            f"answered HTTP {error.code} for {url}",
+        ) from error
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        return "cannot_verify", None, f"could not reach {url}: {error}"
 
 
 def check_pypi_version(fetch_json, package, version):
@@ -200,6 +291,20 @@ def check_artifacts_match(pypi_urls, built_files):
                 "artifacts. Remove the PyPI files (or re-cut the release); "
                 "do not re-upload a rebuild.",
             )
+
+
+def _asset_download_url(asset, token):
+    """Where to download a release asset from.
+
+    With a credential, the API's octet-stream endpoint serves the asset
+    even when the repository is private and for GitHub App tokens; the
+    browser download url answers only where the repository is public.
+    Anonymous callers have only the browser url.
+    """
+    api_url = asset.get("url") or ""
+    if token and api_url.startswith("https://api.github.com/"):
+        return api_url
+    return asset["browser_download_url"]
 
 
 def pyproject_defaults(pyproject_path):
@@ -322,6 +427,8 @@ def run_verification(
     tag_prefix="v",
     fetch_json=_fetch_json,
     fetch_bytes=_fetch_bytes,
+    fetch_release=_fetch_release,
+    token_lookup=github_token,
     run_command=_run_command,
     install_timeout=INSTALL_TIMEOUT,
     keep_venv=False,
@@ -344,24 +451,36 @@ def run_verification(
         ))
 
         tag = f"{tag_prefix}{version}"
-        release_body = fetch_json(GITHUB_RELEASE_URL.format(repo=repo, tag=tag))
-        if release_body is None:
+        outcome, release_body, detail = fetch_release(
+            GITHUB_RELEASE_URL.format(repo=repo, tag=tag)
+        )
+        if outcome == "cannot_verify":
             raise VerificationError(
                 "github_release",
-                f"no GitHub release for tag {tag} in {repo} yet; the release "
-                f"workflow did not finish (or the tag did not match "
+                f"cannot verify the GitHub release for tag {tag} in {repo}: "
+                f"{detail}. No answer was had, so no verdict — the release is "
+                "neither confirmed present nor declared absent.",
+                reason="cannot_verify",
+            )
+        if outcome == "missing":
+            raise VerificationError(
+                "github_release",
+                f"no GitHub release for tag {tag} in {repo} ({detail}); the "
+                f"release workflow did not finish (or the tag did not match "
                 f"{package}).",
+                reason="missing",
             )
         sdist, wheel = pick_release_assets(json.loads(release_body))
         record(Check(
             "github_release",
             "ok",
-            f"sdist={sdist['name']} wheel={wheel['name']}",
+            f"release present; sdist={sdist['name']} wheel={wheel['name']}",
+            reason="present",
         ))
 
         built_files = []
         for asset in (sdist, wheel):
-            blob = fetch_bytes(asset["browser_download_url"])
+            blob = fetch_bytes(_asset_download_url(asset, token_lookup()))
             if blob is None:
                 raise VerificationError(
                     "github_release",
@@ -396,7 +515,7 @@ def run_verification(
         print(result_line(package, version, repo, checks), flush=True)
         return checks
     except VerificationError as error:
-        record(Check(error.name, "fail", error.detail))
+        record(Check(error.name, "fail", error.detail, reason=error.reason))
         print(result_line(package, version, repo, checks), flush=True)
         raise
     except RegistryUnreachable as error:
@@ -451,8 +570,11 @@ def main(argv=None):
         )
     except RegistryUnreachable:
         return 2
-    except VerificationError:
-        return 1
+    except VerificationError as error:
+        # A check that had no answer (network failure, rejected credential,
+        # an anonymous 404 from a private repository) is exit code 2: no
+        # verdict was reached, which is not the same as a failed release.
+        return 2 if error.reason == "cannot_verify" else 1
     return 0
 
 

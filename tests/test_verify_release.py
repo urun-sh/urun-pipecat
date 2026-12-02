@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import json
 import pathlib
+import shutil
 import tempfile
 import urllib.error
 
@@ -127,14 +128,31 @@ def _full_seams():
     """Fetchers for a passing offline verification of urun-pipecat 0.1.0."""
     fetch_json = _fetcher({
         "https://pypi.org/pypi/urun-pipecat/0.1.0/json": _fake_pypi(),
-        "https://api.github.com/repos/urun-sh/urun-pipecat/releases/tags/v0.1.0":
-            _fake_github(),
     })
     fetch_bytes = _fetcher_bytes({
         "https://github.com/" + SDIST_NAME: SDIST_BLOB,
         "https://github.com/" + WHEEL_NAME: WHEEL_BLOB,
     })
     return fetch_json, fetch_bytes
+
+
+def _release_fetcher(body=None, outcome="present", detail=""):
+    """A fetch_release seam: (outcome, body, detail) for one release url."""
+    if body is None:
+        body = _fake_github()
+
+    def fetch(url):
+        return outcome, json.dumps(body).encode(), detail
+
+    return fetch
+
+
+def _scrub_credentials(monkeypatch):
+    """Leave the script no credential to find: no token in the environment
+    and no gh on the machine."""
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
 
 
 # --- registry answers -------------------------------------------------------
@@ -258,6 +276,8 @@ def test_full_verification_passes_and_prints_machine_readable_lines(capsys):
         fetch_json=fetch_json,
         fetch_bytes=fetch_bytes,
         run_command=_happy_runner(),
+        fetch_release=_release_fetcher(),
+        token_lookup=lambda: None,
     )
     assert [check.name for check in checks] == [
         "pypi_version",
@@ -290,6 +310,8 @@ def test_full_verification_installs_from_pypi_without_local_paths():
         fetch_json=fetch_json,
         fetch_bytes=fetch_bytes,
         run_command=runner,
+        fetch_release=_release_fetcher(),
+        token_lookup=lambda: None,
     )
     installs = [argv for argv in runner.calls if "install" in [str(a) for a in argv]]
     assert installs, "no install command ran"
@@ -315,3 +337,101 @@ def test_import_reporting_a_wrong_version_fails():
         verify.check_import_version(run, "urun_pipecat", "0.1.0", "/venv/bin/python")
     assert excinfo.value.name == "import_version"
     assert "0.0.9" in excinfo.value.detail
+
+
+# --- the GitHub release verdict must never be faked --------------------------
+
+
+def test_authenticated_404_means_release_missing(monkeypatch):
+    """A 404 on a call that carried a credential is a real absence: GitHub
+    answers 404 for a tag with no release, not for one it cannot show."""
+    verify = _load()
+    monkeypatch.setenv("GITHUB_TOKEN", "secret-token")
+
+    def urlopen(request, timeout=None):
+        raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(verify.urllib.request, "urlopen", urlopen)
+    fetch_json, fetch_bytes = _full_seams()
+    with pytest.raises(verify.VerificationError) as excinfo:
+        verify.run_verification(
+            "urun-pipecat",
+            "0.1.0",
+            "urun-sh/urun-pipecat",
+            fetch_json=fetch_json,
+            fetch_bytes=fetch_bytes,
+            run_command=_happy_runner(),
+            fetch_release=verify._fetch_release,
+        )
+    assert excinfo.value.name == "github_release"
+    assert excinfo.value.reason == "missing"
+
+
+def test_anonymous_404_is_cannot_verify_never_missing(monkeypatch, capsys):
+    """A private repository answers 404 to anonymous callers, so an
+    anonymous 404 cannot distinguish 'no release' from 'cannot see'. The
+    check must refuse the missing-release verdict and fail as unverifiable."""
+    verify = _load()
+    _scrub_credentials(monkeypatch)
+
+    def urlopen(request, timeout=None):
+        raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(verify.urllib.request, "urlopen", urlopen)
+    fetch_json, fetch_bytes = _full_seams()
+    with pytest.raises(verify.VerificationError) as excinfo:
+        verify.run_verification(
+            "urun-pipecat",
+            "0.1.0",
+            "urun-sh/urun-pipecat",
+            fetch_json=fetch_json,
+            fetch_bytes=fetch_bytes,
+            run_command=_happy_runner(),
+            fetch_release=verify._fetch_release,
+        )
+    assert excinfo.value.name == "github_release"
+    assert excinfo.value.reason == "cannot_verify"
+    assert "missing" not in excinfo.value.detail.lower()
+    out = capsys.readouterr().out
+    result = [line for line in out.splitlines() if line.startswith("RESULT ")][-1]
+    payload = json.loads(result[len("RESULT "):])
+    assert payload["ok"] is False
+    check = next(c for c in payload["checks"] if c["name"] == "github_release")
+    assert check["reason"] == "cannot_verify"
+
+
+def test_http_401_and_403_cannot_verify(monkeypatch):
+    """A rejected credential means no answer was had, not an absent release."""
+    verify = _load()
+    monkeypatch.setenv("GITHUB_TOKEN", "rejected-token")
+    url = "https://api.github.com/repos/urun-sh/urun-pipecat/releases/tags/v0.1.0"
+    for code in (401, 403):
+
+        def urlopen(request, timeout=None, code=code):
+            raise urllib.error.HTTPError(request.full_url, code, "denied", {}, None)
+
+        monkeypatch.setattr(verify.urllib.request, "urlopen", urlopen)
+        outcome, body, detail = verify._fetch_release(url)
+        assert outcome == "cannot_verify"
+
+
+def test_present_release_with_both_assets_is_ok():
+    """A release the fetch returns present passes as before, with the two
+    assets named in the check detail."""
+    verify = _load()
+    fetch_json, fetch_bytes = _full_seams()
+    checks = verify.run_verification(
+        "urun-pipecat",
+        "0.1.0",
+        "urun-sh/urun-pipecat",
+        fetch_json=fetch_json,
+        fetch_bytes=fetch_bytes,
+        run_command=_happy_runner(),
+        fetch_release=_release_fetcher(),
+        token_lookup=lambda: None,
+    )
+    github = next(check for check in checks if check.name == "github_release")
+    assert github.status == "ok"
+    assert github.reason == "present"
+    assert SDIST_NAME in github.detail
+    assert WHEEL_NAME in github.detail

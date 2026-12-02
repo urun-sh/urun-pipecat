@@ -33,6 +33,7 @@ from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.transports import base_output
 from pipecat.transports.base_output import BaseOutputTransport
+from pipecat.transports.base_transport import TransportParams
 from pipecat.workers.runner import WorkerRunner
 
 from test_voice_service import (
@@ -312,37 +313,6 @@ class TestSessionFlow:
         assert mic.stopped
 
 
-class TestProbeSuppression:
-    """The PyAudio probe silences only the known chatter, and replays the
-    rest even when the probed initialization raises — the fd-2 swap must
-    never swallow a diagnostic the operator needs."""
-
-    KNOWN_CHATTER = b"ALSA lib pcm probe line\nJackShmReadWritePtr::Init\n"
-    REAL_DIAGNOSTIC = b"a real diagnostic the operator must see\n"
-
-    def _make_noise(self):
-        os.write(2, self.KNOWN_CHATTER + self.REAL_DIAGNOSTIC)
-
-    def test_known_chatter_is_filtered(self, pipecat_mic, capfd):
-        with pipecat_mic.quiet_portaudio_probe():
-            self._make_noise()
-        err = capfd.readouterr().err
-        assert "ALSA lib" not in err
-        assert "JackShmReadWritePtr" not in err
-        assert self.REAL_DIAGNOSTIC.decode() in err
-
-    def test_diagnostics_replay_when_initialization_raises(self, pipecat_mic, capfd):
-        class Boom(Exception):
-            pass
-
-        with pytest.raises(Boom):
-            with pipecat_mic.quiet_portaudio_probe():
-                self._make_noise()
-                raise Boom("speaker initialization failed")
-        # The replay lives in the finally: the unrecognized diagnostic the
-        # captured window held must surface even though the body raised.
-        assert self.REAL_DIAGNOSTIC.decode() in capfd.readouterr().err
-
 def _recording_terminal_class(pipecat_mic):
     """A terminal that records every user caption the wiring delivers."""
 
@@ -596,7 +566,11 @@ def _playout_transport_class(pipecat_mic):
 
     class MemoryPlayoutTransport(BaseOutputTransport):
         def __init__(self, *, writes: list, write_delay: float = 0.0):
-            super().__init__(pipecat_mic.TRANSPORT_PARAMS)
+            # The example's TRANSPORT_PARAMS describe the mic input; the
+            # playout fake needs its own output configuration.
+            super().__init__(
+                TransportParams(audio_out_enabled=True, audio_out_sample_rate=24000)
+            )
             self._writes = writes
             self._write_delay = write_delay
 
@@ -753,3 +727,55 @@ class TestReplyPlayout:
             "agent: See you soon"
         )
 
+
+
+# --- The example's own speaker ----------------------------------------------
+
+
+class TestSpeakerPlayback:
+    """The example plays through its own speaker transport, no PyAudio."""
+
+    async def test_the_reply_reaches_the_pw_play_speaker(
+        self, pipecat_mic, voice_server, capsys, tmp_path, monkeypatch
+    ):
+        # A fake pw-play on PATH: the Linux speaker's device write is a file
+        # here, so the test sees exactly the bytes the example plays.
+        recording = tmp_path / "speaker.raw"
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        pw_play = fake_bin / "pw-play"
+        pw_play.write_text('#!/bin/sh\nexec cat > "$SPEAKER_TEST_OUT"\n')
+        pw_play.chmod(0o755)
+        monkeypatch.setenv("SPEAKER_TEST_OUT", str(recording))
+        monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
+
+        mic = _synthetic_mic_class(pipecat_mic)("auto")
+        await pipecat_mic.run_session(
+            mic,
+            pipecat_mic.SpeakerOutput(),
+            api_key=TEST_KEY,
+            base_url=voice_server.url,
+            session_seconds=2.0,
+        )
+        out = capsys.readouterr().out
+        # The reply's audio went through the real output transport to the
+        # device write — this file, not a test sink.
+        assert TURN_AUDIO in recording.read_bytes()
+        # The playout lifecycle still brackets the reply, and the bounded
+        # session shut the capture and the speaker down.
+        assert (
+            out.index("mic: signal")
+            < out.index("agent: reply")
+            < out.index("limit reached, ending")
+        )
+        assert mic.stopped
+
+
+def test_conversation_demands_the_key_before_capture(pipecat_mic, monkeypatch):
+    # The service demands its key at construction, which happens after the
+    # mic opens; main() checks the key first so a missing key does not
+    # waste a capture session.
+    monkeypatch.delenv("URUN_API_KEY", raising=False)
+    monkeypatch.setattr(sys, "argv", ["pipecat_mic"])
+    with pytest.raises(SystemExit, match="URUN_API_KEY"):
+        pipecat_mic.main()

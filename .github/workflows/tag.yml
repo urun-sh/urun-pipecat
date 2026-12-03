@@ -9,14 +9,7 @@ on:
       - "v*.*.*"
       - "*-v*.*.*"
 
-permissions:
-  contents: write
-  pull-requests: write
-  issues: write
-  statuses: write
-  packages: write
-  id-token: write
-  actions: read
+permissions: {}
 
 concurrency:
   group: tag-${{ github.ref }}
@@ -27,6 +20,14 @@ jobs:
     name: pipeline
     uses: urun-sh/dagger-pipeline/.github/workflows/reusable-tag.yml@v1
     secrets: inherit # pragma: allowlist secret
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      statuses: write
+      packages: write
+      id-token: write
+      actions: read
 
   # PyPI and npm trusted publishing bind the workflow FILE that uploads, and
   # PyPI matches it against job_workflow_ref (pypi/warehouse#20083): an upload

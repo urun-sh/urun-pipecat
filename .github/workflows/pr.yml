@@ -1,0 +1,33 @@
+# FROZEN ENTRY POINT: byte-identical in every urun-sh repo. Bots never edit
+# this file (urun-sandbox has no Workflows: write and never will). Per-repo
+# logic lives in pipeline/deploy.yml (bot-editable) and in
+# urun-sh/dagger-pipeline@v1. Design: factory docs/delivery/DELIVERY-FLOW.md.
+# Required check: `pipeline / gate`.
+name: pr
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  statuses: write
+  checks: write
+  packages: read
+  id-token: write
+  actions: read
+
+concurrency:
+  group: pr-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pipeline:
+    name: pipeline
+    if: github.event_name != 'push' || github.ref_name == github.event.repository.default_branch
+    uses: urun-sh/dagger-pipeline/.github/workflows/reusable-pipeline.yml@v1
+    secrets: inherit # pragma: allowlist secret

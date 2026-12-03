@@ -1,0 +1,27 @@
+# FROZEN ENTRY POINT: byte-identical in every urun-sh repo. See pr.yml.
+# A merge to the default branch builds and deploys dev, then self-checks.
+name: main
+
+on:
+  push:
+    branches: [main, dev]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  statuses: write
+  packages: write
+  id-token: write
+  actions: read
+
+concurrency:
+  group: main-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  pipeline:
+    name: pipeline
+    if: github.ref_name == github.event.repository.default_branch
+    uses: urun-sh/dagger-pipeline/.github/workflows/reusable-main.yml@v1
+    secrets: inherit # pragma: allowlist secret

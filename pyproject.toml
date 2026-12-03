@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "urun-pipecat"
-version = "0.1.0"
+version = "0.1.2"
 description = "uRun LLM, speech-to-text, and speech-synthesis services for Pipecat — OpenAI-compatible chat completions with reasoning streamed as thought frames, realtime transcription, and speech synthesis on the /v1/audio/speech lane"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -25,6 +25,12 @@ classifiers = [
 ]
 dependencies = [
     "pipecat-ai[openai]>=1.11.0,<2.0",
+    # The voice examples' audio backend: sounddevice (whose macOS and
+    # Windows wheels bundle PortAudio) for the mic picker and the speaker
+    # on every platform that does not drive capture through PipeWire.
+    # Linux capture and playback run through the PipeWire command-line
+    # tools instead — a system package, not a pip one; see the README.
+    'sounddevice>=0.5; sys_platform != "linux"',
 ]
 
 [project.urls]
@@ -44,15 +50,12 @@ dev = [
 example = [
     "pipecat-ai[daily,silero]>=1.11.0,<2.0",
 ]
-# The voice-agent mic example needs only the core package plus these:
-# PyAudio for Pipecat's local speaker transport, and sounddevice (whose
-# macOS and Windows wheels bundle PortAudio) for mic selection on every
-# platform that does not drive capture through PipeWire. User captions are
-# the voice session's own input transcription, so the example needs no VAD
-# runtime. Linux capture needs the PipeWire command-line tools instead —
-# see the README.
+# The audio backend moved into the base dependencies in 0.1.2, so the
+# quickstart needs no extra. `mic` stays only as an alias for readers of
+# the old README: it installs the same requirement (already in the base
+# install) and adds nothing. User captions are the voice session's own
+# input transcription, so the example needs no VAD runtime.
 mic = [
-    "pyaudio>=0.2.14",
     'sounddevice>=0.5; sys_platform != "linux"',
 ]
 

@@ -1,0 +1,99 @@
+# FROZEN ENTRY POINT: byte-identical in every urun-sh repo. See pr.yml.
+# A release tag promotes what main already built to prod, every region in one
+# step, or publishes the artifact the tag names.
+name: tag
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+      - "*-v*.*.*"
+
+permissions: {}
+
+concurrency:
+  group: tag-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  pipeline:
+    name: pipeline
+    uses: urun-sh/dagger-pipeline/.github/workflows/reusable-tag.yml@v1
+    secrets: inherit # pragma: allowlist secret
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      statuses: write
+      packages: write
+      id-token: write
+      actions: read
+
+  # PyPI and npm trusted publishing bind the workflow FILE that uploads, and
+  # PyPI matches it against job_workflow_ref (pypi/warehouse#20083): an upload
+  # inside the reusable workflow would be dagger-pipeline's file, not this
+  # repo's. So the upload runs here, from tag.yml, on the dist/ the pipeline
+  # built. Trusted publishers name workflow `tag.yml` + the environment below.
+  publish:
+    name: publish
+    needs: pipeline
+    if: needs.pipeline.outputs.publish != ''
+    runs-on: ubuntu-24.04
+    environment: ${{ needs.pipeline.outputs.publish_env }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      # twine refuses any file that is not a wheel or sdist, so a pypi+npm
+      # release hands PyPI only its own distributions.
+      - if: contains(needs.pipeline.outputs.publish, 'pypi')
+        run: mkdir -p pypi-dist && find dist -maxdepth 1 \( -name '*.whl' -o -name '*.tar.gz' \) -exec cp {} pypi-dist/ \;
+      - if: contains(needs.pipeline.outputs.publish, 'pypi')
+        uses: pypa/gh-action-pypi-publish@76f52bc884231f62b9a034ebfe128415bbaabdfc # v1.12.4
+        with:
+          packages-dir: pypi-dist/
+          skip-existing: true
+      - if: contains(needs.pipeline.outputs.publish, 'npm')
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+      # Retry-safe: a version npm already serves is skipped when it is these
+      # exact bytes (shasum match) and fails loudly when it is not.
+      - if: contains(needs.pipeline.outputs.publish, 'npm')
+        run: |
+          set -euo pipefail
+          for t in dist/*.tgz; do
+            pkg="$(tar -xOzf "$t" package/package.json | jq -r '.name + "@" + .version')"
+            served="$(npm view "$pkg" dist.shasum 2>/dev/null || true)"
+            if [ -z "$served" ]; then npm publish "$t" --access public
+            elif [ "$served" = "$(sha1sum "$t" | cut -d' ' -f1)" ]; then echo "$pkg already published with these bytes"
+            else echo "::error::$pkg is already on npm with different bytes; cut a new version"; exit 1; fi
+          done
+      # Self-check: the registries actually serve what was uploaded.
+      - name: verify the registries serve the release
+        run: |
+          set -euo pipefail
+          for f in dist/*.whl dist/*.tar.gz; do
+            [ -e "$f" ] || continue
+            b="$(basename "$f")"; name="${b%%-*}"
+            for i in $(seq 1 40); do
+              curl -fsS -H 'Cache-Control: no-cache' "https://pypi.org/simple/${name//_/-}/" | grep -F "$b" >/dev/null && { echo "pypi serves $b"; break; }
+              [ "$i" = 40 ] && { echo "::error::pypi never listed $b"; exit 1; }
+              sleep 15
+            done
+          done
+          for t in dist/*.tgz; do
+            [ -e "$t" ] || continue
+            pkg="$(tar -xOzf "$t" package/package.json | jq -r '.name + "@" + .version')"
+            for i in $(seq 1 20); do
+              npm view "$pkg" version >/dev/null 2>&1 && { echo "npm serves $pkg"; break; }
+              [ "$i" = 20 ] && { echo "::error::npm never served $pkg"; exit 1; }
+              sleep 30
+            done
+          done

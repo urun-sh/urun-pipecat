@@ -4,7 +4,51 @@ All notable changes to this project are documented in this file. The format
 is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] — Unreleased
+## [0.1.2] — Unreleased
+
+### Fixed
+
+- `python -m urun_pipecat.examples.mic` no longer crashes on launch with
+  `AttributeError: 'SpeakerOutput' object has no attribute 'output'`: the
+  entry point passed a method of the speaker transport instead of the
+  transport itself. A new test runs the example's `main()` with a synthetic
+  microphone and fails on the 0.1.1 code with exactly that error.
+
+### Changed
+
+- The audio backend moved into the base install, so there is no extra step
+  for the demo: `pip install urun-pipecat` is the whole setup (sounddevice
+  on macOS and Windows, whose wheels bundle PortAudio; on Linux, capture
+  and playback go through the PipeWire command-line tools — a system
+  package, not a pip one). The `mic` extra remains as an alias that
+  installs the same requirement, which is already in the base install, so
+  `pip install "urun-pipecat[mic]"` keeps working for readers of the old
+  README.
+- The README and the mic example's README now open with a plain
+  `pip install urun-pipecat` instead of the `mic` extra.
+
+## [0.1.1] — Unreleased
+
+### Fixed
+
+- The `mic` extra no longer pulls in PyAudio, so installing it needs no
+  compiler and no manual PortAudio setup: the microphone example plays
+  through `sounddevice` on macOS and Windows (whose wheels bundle
+  PortAudio) and through the PipeWire command-line tools on Linux — a
+  system package, not a pip one, as the example's README names. A clean
+  `pip install "urun-pipecat[mic]"` is the whole setup on every platform.
+
+### Added
+
+- The README opens with a quickstart: install with the `mic` extra, set
+  `URUN_API_KEY`, and run the microphone example from your terminal, so
+  the package page shows a working voice session before the service
+  reference.
+- A packaging test that fails when a shipped example imports anything the
+  declared dependencies do not provide, so an example can no longer turn
+  a clean `pip install` into a manual install step.
+
+## [0.1.0] — 2026-12-02
 
 ### Added
 
@@ -85,13 +129,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   three-processor pipeline (`transport.input()`, `UrunRealtimeVoiceService`,
   `transport.output()`) for a bounded session. While it runs, one concise
   line per milestone — mic streaming, mic signal, agent reply, the bounded
-  end, and any error frame — tells a quiet session apart from a dead one,
-  and PyAudio's ALSA/JACK device-probe chatter stays off the console. An
+  end, and any error frame — tells a quiet session apart from a dead one.
+  The speaker plays through the example's own Pipecat output transport —
+  `pw-play` on Linux, sounddevice (whose macOS and Windows wheels bundle
+  PortAudio) elsewhere — so a clean `pip install` needs no compiler and no
+  system PortAudio. An
   offline test runs the example's own wiring with a synthetic mic, a local
   fake session, and an in-memory sink, covering speech, silence with no
   reply, a failed dial, and shutdown. Running it takes the `mic` extra —
-  `pip install "urun-pipecat[mic]"` — plus the PipeWire or PortAudio OS
-  packages its README names.
+  `pip install "urun-pipecat[mic]"` — plus the PipeWire command-line tools
+  on Linux; its README names them.
 - The microphone example ships inside the wheel and runs as a module from
   any environment where the wheel is installed (an editable checkout keeps
   running the example by its script path, as its README documents):
@@ -176,4 +223,5 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Package skeleton (`pyproject.toml`, `src/` layout, `py.typed`), README,
   tests, and GitHub Actions CI (ruff + pytest on Python 3.11–3.13).
 
+[0.1.1]: https://github.com/urun-sh/urun-pipecat
 [0.1.0]: https://github.com/urun-sh/urun-pipecat

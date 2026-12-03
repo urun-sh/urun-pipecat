@@ -20,21 +20,20 @@ application code never opens a WebSocket.
 
 ## Run it
 
-Install the package with the `mic` extra and run the example as a module:
+Install the package and run the example as a module:
 
 ```sh
-pip install "urun-pipecat[mic]"
+pip install urun-pipecat
 python -m urun_pipecat.examples.mic --check-mic
 ```
 
-The `mic` extra installs PyAudio (Pipecat's local speaker transport) and
-sounddevice, whose macOS and Windows wheels bundle PortAudio. From a
-checkout instead, install
-the package editable and run the script:
+The package installs sounddevice, whose macOS and Windows wheels bundle
+PortAudio — nothing to compile, nothing to install by hand. From a checkout
+instead, install the package editable and run the script:
 
 ```sh
 uv venv --clear .venv
-uv pip install --python .venv/bin/python -e ".[mic]"
+uv pip install --python .venv/bin/python -e .
 .venv/bin/python examples/voice-agent-mic/pipecat_mic.py --check-mic
 ```
 
@@ -42,13 +41,13 @@ From the example directory instead, use `../../.venv/bin/python`.
 
 ## Platform prerequisites
 
-Microphone capture runs through PipeWire on Linux and PortAudio elsewhere:
+The mic and the speaker run through PipeWire on Linux and PortAudio
+elsewhere — the PortAudio side always comes bundled in sounddevice's
+wheels, so no compiler or system PortAudio is ever needed:
 
 - **Linux** — install the PipeWire command-line tools (`pipewire-bin` on
-  Ubuntu, providing `pw-dump` and `pw-record`), plus the PortAudio
-  development headers for the PyAudio speaker
-  (`portaudio19-dev build-essential`).
-- **macOS** — install PortAudio (`brew install portaudio`), and allow
+  Ubuntu, providing `pw-dump`, `pw-record`, and `pw-play`).
+- **macOS** — allow
   microphone access for your terminal app (System Settings → Privacy &
   Security → Microphone, then restart the terminal) if capture fails.
 - **Windows** — sounddevice's wheel bundles PortAudio; nothing extra.
@@ -159,6 +158,7 @@ session silently — a refused dial, a server error event — print here.
 
 Microphone selection and capture are adapted from the [Sense SDK cheese
 demo](https://github.com/urun-sh/sense-sdk/blob/main/examples/python/cheese_demo.py).
-Pipecat handles speaker playback. On Linux, PyAudio's device probe prints
-ALSA and JACK warnings while the speaker initializes; the example keeps
-that known probe chatter off the console and replays anything else.
+The speaker plays through the same backends — `pw-play` on Linux,
+sounddevice elsewhere — so playout tracking, interruption handling, and the
+bot-speaking frames still come from Pipecat's output transport: the example
+only implements the device write.

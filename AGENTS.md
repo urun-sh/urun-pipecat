@@ -53,7 +53,7 @@ External contributors should start with [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Release
 
-- Releases are tag-driven, mirroring `urun-sense`: bump `version` in
+- Releases are tag-driven: bump `version` in
   `pyproject.toml`, add a `CHANGELOG.md` entry, then tag and push
   `v<version>`. The tag's version must match `pyproject.toml` exactly.
 - The `v*` workflow builds with `uv build`, checks the distributions, and

@@ -1,7 +1,5 @@
-# Pipeline manifest (schema v1): bot-editable. The frozen workflows in
-# .github/workflows only read it. Design: factory docs/delivery/DELIVERY-FLOW.md.
-# Retired: ci.yml (lanes below) and release.yaml (the v* tag entry: the gate
-# moved to ci/release-gate.sh, the PyPI upload to the frozen tag.yml).
+# Pipeline manifest (schema v1): the CI lanes and the release gate. The
+# workflows in .github/workflows read it; each lane runs on every pull request.
 version: 1
 
 checks:

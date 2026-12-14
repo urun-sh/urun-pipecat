@@ -42,7 +42,7 @@ python -m urun_pipecat.examples.mic
 
 Wear headphones, wait for the status line to show `●  Listening…`, and speak. The session renders as a scrolling transcript: what you say appears as a grey line that commits when your turn ends, the agent's reply appears as text while its speech plays, and the session ends after 60 seconds (`○  Session ended`). Pick a mic with `--check-mic` first if capture fails; it runs a two-second keyless capture check.
 
-On Linux, the mic and the speaker run through PipeWire — make `pw-record`, `pw-play`, and `pw-dump` available on your PATH (`pipewire-bin` on Ubuntu). See the [mic example's README](examples/voice-agent-mic/README.md) for platform details and flags.
+On Linux, the mic and the speaker run through PipeWire — make `pw-record`, `pw-play`, and `pw-dump` available on your PATH (`pipewire-bin` on Ubuntu). See the [mic example's README](https://github.com/urun-sh/urun-pipecat/blob/main/examples/voice-agent-mic/README.md) for platform details and flags.
 
 ## What it provides
 
@@ -82,7 +82,7 @@ pipeline = Pipeline([transport.input(), service, transport.output()])
 ```
 
 A headset conversation with it, no room needed, is the
-[local microphone example](examples/voice-agent-mic/README.md).
+[local microphone example](https://github.com/urun-sh/urun-pipecat/blob/main/examples/voice-agent-mic/README.md).
 
 
 ## Usage
@@ -124,16 +124,16 @@ pipeline = Pipeline(
 See the examples shipped inside the package for complete, runnable voice
 pipelines:
 
-- [`urun_pipecat/examples/foundational.py`](src/urun_pipecat/examples/foundational.py)
+- [`urun_pipecat/examples/foundational.py`](https://github.com/urun-sh/urun-pipecat/blob/main/src/urun_pipecat/examples/foundational.py)
   — a Daily room voice pipeline with a live microphone and speaker.
-- [`urun_pipecat/examples/recorded.py`](src/urun_pipecat/examples/recorded.py)
+- [`urun_pipecat/examples/recorded.py`](https://github.com/urun-sh/urun-pipecat/blob/main/src/urun_pipecat/examples/recorded.py)
   — the same pipeline over a recording: the input WAV is spoken into the
   pipeline at real time and the bot's reply is written back as a WAV, no
   microphone or room needed.
-- [`urun_pipecat/examples/colocated.py`](src/urun_pipecat/examples/colocated.py)
+- [`urun_pipecat/examples/colocated.py`](https://github.com/urun-sh/urun-pipecat/blob/main/src/urun_pipecat/examples/colocated.py)
   — the same pipeline, colocated onto one speech-to-speech session (next
   section).
-- [`examples/voice-agent-mic`](examples/voice-agent-mic/README.md), shipped
+- [`examples/voice-agent-mic`](https://github.com/urun-sh/urun-pipecat/blob/main/examples/voice-agent-mic/README.md), shipped
   as `urun_pipecat.examples.mic` — talk to the combined `voice-agent`
   endpoint with your microphone and speakers through
   `UrunRealtimeVoiceService`.
@@ -270,7 +270,7 @@ and wraps it with `UrunColocated` — see the colocation section above.
 
 ```bash
 git clone https://github.com/urun-sh/urun-pipecat
-pip install -e "urun-pipecat[example]"    # from PyPI once the first release is published
+pip install -e "./urun-pipecat[example]"
 export URUN_API_KEY="urun_sk_..."
 
 # A live room conversation (needs a Daily room):
@@ -318,7 +318,7 @@ services speaks [RTVI](https://docs.pipecat.ai/client/introduction) when it is
 fronted by a Pipecat transport bot — the shipped WebSocket bot
 (`urun_pipecat.examples.rtvi_ws`, run by the `rtvi-voice-client` example in the
 [uRun examples repository](https://github.com/urun-sh/examples)) is driven by
-the [@pipecat-ai client SDKs](https://docs.pipecat.ai/client-sdk/introduction);
+the [@pipecat-ai client SDKs](https://docs.pipecat.ai/client/introduction);
 the same pipeline behind any other RTVI-capable transport is reachable the
 same way.
 
@@ -376,7 +376,7 @@ section.
 supported.
 
 **The mic example cannot capture.** See the
-[mic example's README](examples/voice-agent-mic/README.md) for the
+[mic example's README](https://github.com/urun-sh/urun-pipecat/blob/main/examples/voice-agent-mic/README.md) for the
 PipeWire/PortAudio prerequisites per platform, and run
 `python -m urun_pipecat.examples.mic --check-mic` for a keyless capture
 check.
@@ -385,9 +385,9 @@ check.
 
 Maintained by [uRun](https://urun.sh). See the
 [uRun docs](https://docs.urun.sh) for the inference API reference. Release
-notes live in [CHANGELOG.md](CHANGELOG.md); the package is published to
+notes live in [CHANGELOG.md](https://github.com/urun-sh/urun-pipecat/blob/main/CHANGELOG.md); the package is published to
 PyPI as [`urun-pipecat`](https://pypi.org/project/urun-pipecat/).
-BSD-2-Clause; see [LICENSE](LICENSE).
+BSD-2-Clause; see [LICENSE](https://github.com/urun-sh/urun-pipecat/blob/main/LICENSE).
 
 ## Installation
 
@@ -397,26 +397,24 @@ non-Linux, the `sounddevice` audio backend (on Linux, audio capture and
 playback go through the PipeWire command-line tools instead — a system
 package, not a pip one).
 
-The first release is not on PyPI yet. Until it is published, install from
-a checkout:
+Install it from PyPI, with pip or [uv](https://docs.astral.sh/uv/):
+
+```bash
+pip install urun-pipecat        # or: uv add urun-pipecat
+```
+
+To work from a checkout instead:
 
 ```bash
 git clone https://github.com/urun-sh/urun-pipecat
 pip install "./urun-pipecat"
 ```
 
-Once published, the same install works from the package name — with
-[uv](https://docs.astral.sh/uv/) as usual:
-
-```bash
-pip install urun-pipecat        # or: uv add urun-pipecat
-```
-
 Optional extras:
 
 | Extra | Adds | For |
 | --- | --- | --- |
-| *(none)* | the package, with the audio backend included: sounddevice on non-Linux (its wheels bundle PortAudio); Linux uses the PipeWire command-line tools instead — a system package, not a pip one — see the [mic example](examples/voice-agent-mic/README.md#platform-prerequisites) | using the services in your own pipeline, and the voice-agent microphone example (`python -m urun_pipecat.examples.mic`) — a terminal transcript UI with user captions on by default (`--no-captions` runs voice-only, `--no-preview` drops the live hypothesis preview) |
+| *(none)* | the package, with the audio backend included: sounddevice on non-Linux (its wheels bundle PortAudio); Linux uses the PipeWire command-line tools instead — a system package, not a pip one — see the [mic example](https://github.com/urun-sh/urun-pipecat/blob/main/examples/voice-agent-mic/README.md#platform-prerequisites) | using the services in your own pipeline, and the voice-agent microphone example (`python -m urun_pipecat.examples.mic`) — a terminal transcript UI with user captions on by default (`--no-captions` runs voice-only, `--no-preview` drops the live hypothesis preview) |
 | `[example]` | the `daily` and `silero` Pipecat extras the shipped examples need | running `urun_pipecat.examples.*` |
 | `[mic]` | nothing: sounddevice is already in the base install; the name stays as an alias for readers of the old README | the same `pip install "urun-pipecat[mic]"` commands from the previous README |
 | `[dev]` | pytest and the test doubles | working on the package itself |

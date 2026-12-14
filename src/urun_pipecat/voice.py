@@ -24,12 +24,17 @@ from typing import Any
 
 from loguru import logger
 from pipecat.audio.utils import create_file_resampler
-from pipecat.frames.frames import InputAudioRawFrame, InterimTranscriptionFrame
+from pipecat.frames.frames import (
+    Frame,
+    InputAudioRawFrame,
+    InterimTranscriptionFrame,
+    LLMFullResponseStartFrame,
+)
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.openai.realtime import events as _realtime_events
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 from pipecat.utils.time import time_now_iso8601
-from websockets.exceptions import ConnectionClosedOK
+from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 
 from .stt import URUN_REALTIME_URL, _is_blank_model
 
@@ -165,6 +170,23 @@ def _fill_response_shape(raw: dict) -> bool:
     return filled
 
 
+def _server_creates_responses(session: Any) -> bool:
+    """Whether a ``session.created`` session object says the server owns turns.
+
+    The voice-agent endpoint reports its turn posture on its first frame:
+    ``turn_detection`` with ``create_response`` true means the server
+    creates every response itself on its own turn detection. That is the
+    session's turn capability: the endpoint refuses a client
+    ``response.create`` (``duplex_engine_owns_turns``), cuts its own reply
+    on a barge-in, and answers a ``conversation.item.truncate`` of that
+    reply with ``item_not_found``.
+    """
+    if not isinstance(session, dict):
+        return False
+    turn_detection = session.get("turn_detection")
+    return isinstance(turn_detection, dict) and turn_detection.get("create_response") is True
+
+
 class _ServerEventAdapter:
     """A websocket that adapts uRun's server events to the parent's models.
 
@@ -207,15 +229,34 @@ class _ServerEventAdapter:
       lane) is swallowed: the parent treats error events as fatal and
       would otherwise end the session over a purely optional feature.
 
+    - The voice-agent endpoint owns its turns: its replies arrive as
+      server-initiated responses, and a client ``response.create`` is
+      refused with ``duplex_engine_owns_turns`` while the session keeps
+      serving. The session's posture is reported to the service — from
+      ``session.created`` (``turn_detection.create_response`` true: the
+      server creates every response) or, failing that, from the first
+      refusal — so the service stops asking. Those refusals, and
+      ``item_not_found`` (the answer to a request naming an item the
+      session does not hold, e.g. a ``conversation.item.truncate`` of a
+      server-initiated reply), are non-fatal on the wire and are dropped
+      here: the parent treats every error event it does not know as fatal
+      and would end a healthy session over them. Every other error event
+      passes through and stays fatal.
+
     Everything else passes through untouched.
     """
 
     def __init__(
-        self, websocket: Any, on_session_event: Any = None, on_transcript_preview: Any = None
+        self,
+        websocket: Any,
+        on_session_event: Any = None,
+        on_transcript_preview: Any = None,
+        on_server_owns_turns: Any = None,
     ):
         self._websocket = websocket
         self._on_session_event = on_session_event
         self._on_transcript_preview = on_transcript_preview
+        self._on_server_owns_turns = on_server_owns_turns
         # Output items whose transcript already arrived as streamed deltas.
         # The wire streams an item's spoken text as
         # ``response.output_audio_transcript.delta`` pieces and ends the item
@@ -228,9 +269,18 @@ class _ServerEventAdapter:
         # order: a synthesized transcript delta must reach the parent before
         # the done event that triggered it.
         self._pending: deque[str] = deque()
+        # Whether a send has met the closed connection. The first failed
+        # send raises to the parent, which surfaces it as an error; the
+        # service drops every later send instead of failing (and logging
+        # an error) once per audio frame until the pipeline stops.
+        self.send_closed = False
 
     async def send(self, message: str):
-        return await self._websocket.send(message)
+        try:
+            return await self._websocket.send(message)
+        except ConnectionClosed:
+            self.send_closed = True
+            raise
 
     async def close(self):
         return await self._websocket.close()
@@ -328,6 +378,20 @@ class _ServerEventAdapter:
                     "captions continue from the transcription deltas alone"
                 )
                 return None
+            code = error.get("code") if isinstance(error, dict) else None
+            if code == "duplex_engine_owns_turns":
+                # A refused ``response.create``: the endpoint creates every
+                # response itself and keeps serving. The refusal is the
+                # posture's proof, so the service stops asking.
+                logger.debug("the endpoint owns its turns; response.create refused (non-fatal)")
+                self._emit_server_owns_turns("refusal")
+                return None
+            if code == "item_not_found":
+                # A request naming an item the session does not hold — the
+                # session keeps serving, only that one request is refused.
+                message = error.get("message", "") if isinstance(error, dict) else ""
+                logger.warning(f"the endpoint refused a request (non-fatal): {message}")
+                return None
         if kind == "response.output_audio_transcript.delta":
             # This item's transcript is streaming; its done event must not
             # synthesize a second copy.
@@ -354,6 +418,8 @@ class _ServerEventAdapter:
                 logger.info(line)
                 self._emit_session_event("queued", reason)
             return None
+        if kind == "session.created" and _server_creates_responses(raw.get("session")):
+            self._emit_server_owns_turns("session")
         if kind == "session.updated":
             # The session is configured: the parent accepts audio from here.
             self._emit_session_event("ready", None)
@@ -424,6 +490,13 @@ class _ServerEventAdapter:
             except Exception as exc:
                 logger.warning(f"session event callback failed: {exc}")
 
+    def _emit_server_owns_turns(self, source: str):
+        if self._on_server_owns_turns is not None:
+            try:
+                self._on_server_owns_turns(source)
+            except Exception as exc:
+                logger.warning(f"turn ownership callback failed: {exc}")
+
 
 class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
     """A realtime speech-to-speech service for uRun's voice-agent endpoint.
@@ -459,6 +532,16 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
       captures at. The endpoint does its own turn detection — no local
       VAD drives the session, and the pipeline sends whatever the mic
       captures.
+    - Server-owned turns: the voice-agent endpoint creates every response
+      itself, reports that posture on ``session.created``, and refuses a
+      client ``response.create``. Once the session says so (or refuses
+      one), the service never sends ``response.create`` or
+      ``conversation.item.truncate`` — the standard pipeline shape with
+      context aggregators runs its conversation setup and then lets the
+      endpoint answer, and a barge-in is the endpoint's own cut. The
+      endpoint's non-fatal refusals (``duplex_engine_owns_turns``,
+      ``item_not_found``) never end the session; every other error event
+      stays fatal.
     """
 
     Settings = OpenAIRealtimeLLMService.Settings
@@ -558,6 +641,14 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
         self._preview_last_rev = 0
         self._preview_last_text: str | None = None
         self._preview_done_turn: int | None = None
+        # The session's turn posture: whether the endpoint creates every
+        # response itself (see :meth:`_on_server_owns_turns`). Learned per
+        # connection, from ``session.created`` or the first refusal.
+        self._server_owns_turns = False
+        # Set while the parent's response creation runs for a session whose
+        # endpoint owns its turns: its response-start frame is withheld, as
+        # no response was asked for — the endpoint's reply brings its own.
+        self._withholding_response_start = False
 
     async def _send_user_audio(self, frame: InputAudioRawFrame):
         """Send user audio at the session's 24 kHz mono, converting what differs.
@@ -600,6 +691,9 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
         session that asked for them, and an endpoint that does not know
         the event answers with an error the adapter swallows.
         """
+        if self._websocket is None:
+            # A new session reports its own turn posture.
+            self._server_owns_turns = False
         await super()._connect()
         if self._websocket is not None:
             self._websocket = _ServerEventAdapter(
@@ -608,11 +702,72 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
                 on_transcript_preview=(
                     self._on_transcript_preview if self._transcript_preview else None
                 ),
+                on_server_owns_turns=self._on_server_owns_turns,
             )
             if self._transcript_preview:
                 await self._websocket.send(
                     json.dumps({"type": "urun.transcript_preview", "enabled": True})
                 )
+
+    def _on_server_owns_turns(self, source: str) -> None:
+        """Record that the endpoint creates every response itself.
+
+        Called from the receive loop when ``session.created`` reports the
+        posture (``source == "session"``) or when the endpoint refuses a
+        ``response.create`` (``"refusal"``). A refused create never started
+        a response, so the response the parent marked active for it is
+        unmarked — a later request must not be held behind it.
+        """
+        if not self._server_owns_turns:
+            logger.info(
+                "the endpoint owns its turns: replies arrive as server-initiated responses, "
+                "so response.create and conversation.item.truncate are not sent"
+            )
+        self._server_owns_turns = True
+        if source == "refusal":
+            # Pipecat 1.18+ tracks the in-flight response; the floor does not.
+            if hasattr(self, "_response_active"):
+                self._response_active = False
+            if hasattr(self, "_response_create_owed"):
+                self._response_create_owed = False
+
+    async def _create_response(self):
+        """Run the parent's response creation, minus the request the endpoint refuses.
+
+        The parent sets the conversation up on the first call (the
+        context's messages as conversation items, then a session update)
+        and then asks for a response. When the endpoint owns its turns,
+        the setup still runs and the ``response.create`` is dropped in
+        :meth:`_ws_send`; the response-start frame the parent pushes for
+        it is withheld, and its in-flight bookkeeping is undone — the
+        endpoint's own reply brings its start and end. Tool results and
+        appended messages reach the endpoint as conversation items; it
+        continues its turn with them itself.
+        """
+        if not self._server_owns_turns:
+            await super()._create_response()
+            return
+        # Pipecat 1.18+ tracks the in-flight response; the floor does not.
+        was_active = getattr(self, "_response_active", None)
+        self._withholding_response_start = True
+        try:
+            await super()._create_response()
+        finally:
+            self._withholding_response_start = False
+        if was_active is not None:
+            # No response was asked for: whatever was in flight (the
+            # endpoint's own reply, or none) still is.
+            self._response_active = was_active
+        if hasattr(self, "_response_create_owed"):
+            self._response_create_owed = False
+        if hasattr(self, "_results_awaiting_response"):
+            self._results_awaiting_response = False
+
+    async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+        """Push a frame, withholding the start of a response nobody asked for."""
+        if self._withholding_response_start and isinstance(frame, LLMFullResponseStartFrame):
+            return
+        await super().push_frame(frame, direction)
 
     async def _on_transcript_preview(self, *, text: str, rev: int, start_ms: int) -> None:
         """Forward one accepted display revision upstream as a frame.
@@ -684,7 +839,7 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
         await super().handle_evt_input_audio_transcription_completed(evt)
 
     async def _ws_send(self, message: dict):
-        """Send a message, keeping ``session.update`` free of the model.
+        """Send a message the endpoint accepts.
 
         The parent's ``_send_session_update`` builds the update from the
         settings, model included — the model syncs into the session
@@ -693,10 +848,26 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
         sessions refuse an update naming one, so the strip keeps the
         update within the fields the bound session accepts.
 
+        When the endpoint owns its turns, ``response.create`` and
+        ``conversation.item.truncate`` are not sent: the endpoint creates
+        its responses itself and cuts its own reply on a barge-in, and it
+        refuses both requests.
+
+        Once a send has met the closed connection (surfaced once, as the
+        parent's error), later sends are dropped: the pipeline keeps
+        delivering audio until it stops, and each frame would otherwise
+        fail and push another error.
+
         Args:
             message: The message dict to serialize and send.
         """
-        if message.get("type") == "session.update":
+        if isinstance(self._websocket, _ServerEventAdapter) and self._websocket.send_closed:
+            return
+        kind = message.get("type")
+        if self._server_owns_turns and kind in ("response.create", "conversation.item.truncate"):
+            logger.trace(f"not sending {kind}: the endpoint owns its turns")
+            return
+        if kind == "session.update":
             session = message.get("session") or {}
             if isinstance(session, dict):
                 session.pop("model", None)

@@ -81,6 +81,19 @@ service = UrunRealtimeVoiceService(model="voice-agent")
 pipeline = Pipeline([transport.input(), service, transport.output()])
 ```
 
+The standard Pipecat shape with context aggregators works too —
+`Pipeline([transport.input(), user_aggregator, service, transport.output(), assistant_aggregator])`.
+The voice-agent endpoint owns its turns (its `session.created` reports
+`turn_detection.create_response: true`): it answers on its own turn
+detection and cuts its own reply on a barge-in. The service therefore
+never sends `response.create` or `conversation.item.truncate` to it; the
+aggregators' context still sets the conversation up (instructions, tools,
+initial messages), tool results reach the endpoint as conversation items,
+and the server's speech events still arrive as Pipecat's proposed
+user-turn frames for the aggregators' turn handling. The
+endpoint's non-fatal refusals (`duplex_engine_owns_turns`,
+`item_not_found`) never end the session; any other error event does.
+
 A headset conversation with it, no room needed, is the
 [local microphone example](examples/voice-agent-mic/README.md).
 

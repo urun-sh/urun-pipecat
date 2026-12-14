@@ -152,6 +152,16 @@ class FakeUrunVoiceServer:
         self.turn_gap = 3
         self.turns_emitted = 0
         self.response_creates = 0
+        # The voice-agent's turn posture: when ``owns_turns`` is set the
+        # endpoint creates every response itself, refuses a client
+        # ``response.create`` with ``duplex_engine_owns_turns`` and answers a
+        # ``conversation.item.truncate`` with ``item_not_found`` — both
+        # non-fatal, the session keeps serving. ``owns_turns_reported``
+        # controls whether ``session.created`` reports the posture
+        # (``turn_detection.create_response``), as the hosted endpoint does.
+        self.owns_turns = False
+        self.owns_turns_reported = True
+        self.truncates = 0
         self.closed = False
         # Input transcription, as the client configured it: ``transcription``
         # is None until a session.update arrives, then the
@@ -219,12 +229,20 @@ class FakeUrunVoiceServer:
                 # A dial the endpoint holds in its capacity queue: the
                 # admission status is the only traffic until a seat opens.
                 await websocket.send(json.dumps(self.admission))
+            session_obj = {"id": "sess", "model": self.model}
+            if self.owns_turns and self.owns_turns_reported:
+                session_obj["turn_detection"] = {
+                    "type": "server_vad",
+                    "silence_duration_ms": 500,
+                    "create_response": True,
+                    "interrupt_response": True,
+                }
             await websocket.send(
                 json.dumps(
                     {
                         "type": "session.created",
                         "event_id": "srv_session_created",
-                        "session": {"id": "sess", "model": self.model},
+                        "session": session_obj,
                     }
                 )
             )
@@ -305,6 +323,23 @@ class FakeUrunVoiceServer:
                     # The client asked for a generation itself. The example
                     # never does during a turn; a test asserts that.
                     self.response_creates += 1
+                    if self.owns_turns:
+                        await self._refuse(
+                            websocket,
+                            "duplex_engine_owns_turns",
+                            "this model is a full-duplex speech engine that decides its own "
+                            "turns; response.create is not accepted",
+                            "response.create",
+                        )
+                elif kind == "conversation.item.truncate":
+                    self.truncates += 1
+                    if self.owns_turns:
+                        await self._refuse(
+                            websocket,
+                            "item_not_found",
+                            f"no assistant message item with id {json.dumps(event.get('item_id'))}",
+                            "item_id",
+                        )
         finally:
             # The handler ends only when the client disconnects or the
             # server closed the socket itself.
@@ -658,6 +693,20 @@ class FakeUrunVoiceServer:
         }
         await websocket.send(json.dumps(error))
 
+    async def _refuse(self, websocket, code: str, message: str, param: str) -> None:
+        """A non-fatal refusal of one client request; the session keeps serving."""
+        error = {
+            "type": "error",
+            "event_id": f"srv_error_{code}",
+            "error": {
+                "type": "invalid_request_error",
+                "code": code,
+                "message": message,
+                "param": param,
+            },
+        }
+        await websocket.send(json.dumps(error))
+
 
 class TestConstruction:
     """The loud construction-time failures and the defaults."""
@@ -767,6 +816,48 @@ class TestAdapter:
 
     def test_unmodeled_event_is_dropped(self):
         assert self._adapt({"type": "session.queued", "event_id": "e"}) is None
+
+    # -- server-owned turns ---------------------------------------------------
+
+    def _refusal(self, code: str) -> dict:
+        return {
+            "type": "error",
+            "event_id": "e",
+            "error": {"type": "invalid_request_error", "code": code, "message": "m", "param": "p"},
+        }
+
+    def test_turn_ownership_reported_from_session_created(self):
+        sources = []
+        adapter = _ServerEventAdapter(None, on_server_owns_turns=sources.append)
+        created = {
+            "type": "session.created",
+            "event_id": "e",
+            "session": {
+                "id": "s",
+                "turn_detection": {"type": "server_vad", "create_response": True},
+            },
+        }
+        assert adapter._adapt(json.dumps(created)) is not None
+        assert sources == ["session"]
+        # A session that leaves response creation to the client reports nothing.
+        created["session"]["turn_detection"]["create_response"] = False
+        adapter._adapt(json.dumps(created))
+        created["session"]["turn_detection"] = None
+        adapter._adapt(json.dumps(created))
+        assert sources == ["session"]
+
+    def test_owns_turns_refusal_is_dropped_and_reported(self):
+        sources = []
+        adapter = _ServerEventAdapter(None, on_server_owns_turns=sources.append)
+        assert adapter._adapt(json.dumps(self._refusal("duplex_engine_owns_turns"))) is None
+        assert sources == ["refusal"]
+
+    def test_item_not_found_is_dropped(self):
+        assert self._adapt(self._refusal("item_not_found")) is None
+
+    def test_other_errors_still_reach_the_parent(self):
+        adapted = self._adapt(self._refusal("insufficient_credits"))
+        assert adapted is not None and adapted["error"]["code"] == "insufficient_credits"
 
     # -- done-only transcripts ----------------------------------------------
     #
@@ -1350,15 +1441,21 @@ class TestWire:
                 InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
                 SleepFrame(sleep=0.3),
                 InputAudioRawFrame(audio=SILENCE_CHUNK, sample_rate=24000, num_channels=1),
-                SleepFrame(sleep=0.5),
+                SleepFrame(sleep=0.2),
+                # Audio keeps arriving after the close, as it does from a
+                # live mic until the pipeline stops.
+                InputAudioRawFrame(audio=SILENCE_CHUNK, sample_rate=24000, num_channels=1),
+                InputAudioRawFrame(audio=SILENCE_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.3),
             ],
         )
         # The turn before the close played normally.
         audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
         assert [f.audio for f in audio_frames] == [TURN_AUDIO]
-        # The closed socket surfaced loudly, never silence.
+        # The closed socket surfaced loudly, never silence — once, not once
+        # per audio frame delivered after the close.
         errors = [f for f in up if isinstance(f, ErrorFrame)]
-        assert errors, "the closed session must surface as an ErrorFrame, never silence"
+        assert len(errors) == 1, [f.error for f in errors]
 
     async def test_input_transcription_rides_the_session_and_flows_upstream(self, voice_server):
         # The GA input-transcription config rides the parent's session
@@ -1821,6 +1918,87 @@ class TestTranscriptPreview:
         )
         deltas = [f for f in up if isinstance(f, InterimTranscriptionFrame)]
         assert "".join(f.text for f in deltas) == INPUT_TEXT
+
+
+class TestServerOwnedTurns:
+    """The standard pipeline shape on an endpoint that owns its turns.
+
+    The voice-agent endpoint creates every response itself, refuses a
+    client ``response.create`` and answers a truncate of its reply with
+    ``item_not_found`` — both non-fatal. A pipeline with Pipecat's context
+    aggregators asks for a response on its first context and truncates on
+    every barge-in, so the session must neither send those requests nor
+    die over their refusals.
+    """
+
+    async def _run_standard_pipeline(self, server):
+        from pipecat.frames.frames import LLMRunFrame
+        from pipecat.pipeline.pipeline import Pipeline
+        from pipecat.processors.aggregators.llm_context import LLMContext
+        from pipecat.processors.aggregators.llm_response_universal import (
+            LLMContextAggregatorPair,
+        )
+
+        service = UrunRealtimeVoiceService(api_key=server.api_key, base_url=server.url)
+        context = LLMContext()
+        user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
+        pipeline = Pipeline([user_aggregator, service, assistant_aggregator])
+        return await run_test(
+            pipeline,
+            frames_to_send=[
+                # The aggregators' "run the LLM now": the service's first
+                # response request, which the endpoint would refuse.
+                LLMRunFrame(),
+                SleepFrame(sleep=0.3),
+                # Two agent turns: the second one's speech start lands while
+                # the first reply is still the tracked audio — a barge-in,
+                # on which the parent truncates the reply.
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.3),
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+            pipeline_params=PipelineParams(audio_in_sample_rate=24000),
+            start_timeout=5.0,
+        )
+
+    async def test_reported_posture_sends_no_create_or_truncate(self, voice_server):
+        voice_server.owns_turns = True
+        down, up = await self._run_standard_pipeline(voice_server)
+
+        assert voice_server.response_creates == 0
+        assert voice_server.truncates == 0
+        # The conversation was still set up: the session update went out.
+        assert voice_server.session_updates
+        # Both server-initiated replies played; the session never died.
+        audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
+        assert [f.audio for f in audio_frames] == [TURN_AUDIO, TURN_AUDIO]
+        assert not any(isinstance(f, ErrorFrame) for f in up), [
+            f.error for f in up if isinstance(f, ErrorFrame)
+        ]
+
+    async def test_refusals_are_non_fatal_when_the_posture_is_unreported(self, voice_server):
+        # session.created carries no posture: the first create goes out and
+        # is refused; the refusal teaches the service, and the session plays
+        # on with no truncate sent after it.
+        voice_server.owns_turns = True
+        voice_server.owns_turns_reported = False
+        down, up = await self._run_standard_pipeline(voice_server)
+
+        assert voice_server.response_creates == 1
+        assert voice_server.truncates == 0
+        audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
+        assert [f.audio for f in audio_frames] == [TURN_AUDIO, TURN_AUDIO]
+        assert not any(isinstance(f, ErrorFrame) for f in up), [
+            f.error for f in up if isinstance(f, ErrorFrame)
+        ]
+
+    async def test_a_client_owned_session_still_gets_its_requests(self, voice_server):
+        # Without the posture the service behaves as Pipecat's parent does:
+        # the run asks for a response, and the barge-in truncates the reply.
+        down, up = await self._run_standard_pipeline(voice_server)
+        assert voice_server.response_creates == 1
+        assert voice_server.truncates >= 1
 
 
 class TestClosure:

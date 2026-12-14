@@ -54,7 +54,7 @@ An LLM service, streaming speech-to-text, speech synthesis, a combined speech-to
 - **Reasoning as thought frames** — reasoning-capable uRun models stream reasoning on the delta's `reasoning_content` field (never inside `content`). The service maps it to `LLMThoughtStartFrame` / `LLMThoughtTextFrame` / `LLMThoughtEndFrame`, so reasoning is available to observers and logging without being sent to TTS.
 - **Loud authentication** — a uRun API key is required at construction (argument or `URUN_API_KEY`); a missing key fails immediately, not on the first request.
 
-`UrunTTSService` is a thin wrapper over Pipecat's `OpenAITTSService` for uRun's `/v1/audio/speech` lane (24 kHz mono PCM16): the same defaults (endpoint, API-key handling, `qwen3-tts-customvoice:bf16`, voice "Ryan", 24 kHz) and any voice string — uRun validates voices server-side against the model's published list and answers a `400` naming the accepted set.
+`UrunTTSService` is a thin wrapper over Pipecat's `OpenAITTSService` for uRun's `/v1/audio/speech` lane (24 kHz mono PCM16): the same defaults (endpoint, API-key handling, `qwen3-tts-customvoice:bf16`, voice "Ryan", 24 kHz) and any voice string — uRun validates voices server-side against the model's published list and answers a `400` naming the accepted set. A model whose voice is fixed at deploy time refuses any per-request voice; pass `voice=None` in its settings and the request omits the field.
 
 ```python
 from urun_pipecat import UrunTTSService

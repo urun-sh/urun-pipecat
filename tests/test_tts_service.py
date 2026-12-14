@@ -41,6 +41,13 @@ BAD_VOICE_MESSAGE = (
     "voice 'Zed' is not supported (must be one of: Aria, Brian, Ryan)"
 )
 
+FIXED_VOICE_MODEL = "qwen3-tts-1.7b-base:bf16"
+"""A model whose voice is fixed at deploy time: it refuses any ``voice``."""
+
+FIXED_VOICE_MESSAGE = (
+    "this model does not accept a per-request voice; its voice is fixed at deploy time"
+)
+
 
 @pytest.fixture
 async def urun_tts_server():
@@ -71,6 +78,16 @@ async def urun_tts_server():
                     }
                 ),
                 content_type="application/json",
+            )
+        if REQUEST_BODIES[0].get("model") == FIXED_VOICE_MODEL and "voice" in REQUEST_BODIES[0]:
+            return web.json_response(
+                {
+                    "error": {
+                        "message": FIXED_VOICE_MESSAGE,
+                        "type": "invalid_request_error",
+                    }
+                },
+                status=400,
             )
         return web.Response(body=AUDIO, content_type="audio/pcm")
 
@@ -217,6 +234,24 @@ class TestSynthesis:
         assert errors
         assert any(BAD_VOICE_MESSAGE in f.error for f in errors)
         assert not any(isinstance(f, TTSAudioRawFrame) for f in down)
+
+    async def test_none_voice_omits_the_field_for_fixed_voice_models(
+        self, urun_tts_server
+    ):
+        # A fixed-voice model refuses any voice field, so voice=None must
+        # leave it out of the request rather than fail client-side.
+        service = UrunTTSService(
+            api_key="urun_sk_x",
+            base_url=await urun_tts_server.speech_url(),
+            settings=UrunTTSService.Settings(model=FIXED_VOICE_MODEL, voice=None),
+        )
+
+        down, up = await _run_tts(service)
+
+        assert "voice" not in REQUEST_BODIES[0]
+        assert not [f for f in [*down, *up] if isinstance(f, ErrorFrame)]
+        audio = b"".join(f.audio for f in down if isinstance(f, TTSAudioRawFrame))
+        assert audio == AUDIO
 
     async def test_bad_key_refusal_surfaces_error_frame(
         self, urun_tts_server

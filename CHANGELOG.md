@@ -4,7 +4,17 @@ All notable changes to this project are documented in this file. The format
 is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.2] — Unreleased
+## [Unreleased]
+
+### Fixed
+
+- `UrunTTSService` works with TTS models whose voice is fixed at deploy
+  time. Pass `settings=UrunTTSService.Settings(model=..., voice=None)`. The
+  request then leaves out the `voice` field. Such models answer `400` to
+  any per-request voice, and before this change `voice=None` failed
+  client-side with "voice must be specified".
+
+## [0.1.2] — 2026-12-03
 
 ### Fixed
 
@@ -27,7 +37,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - The README and the mic example's README now open with a plain
   `pip install urun-pipecat` instead of the `mic` extra.
 
-## [0.1.1] — Unreleased
+## [0.1.1] — 2026-12-02
 
 ### Fixed
 

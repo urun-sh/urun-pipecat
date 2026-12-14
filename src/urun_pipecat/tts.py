@@ -13,7 +13,7 @@ import os
 from collections.abc import AsyncGenerator
 
 from loguru import logger
-from openai import BadRequestError
+from openai import NOT_GIVEN, BadRequestError
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
@@ -35,7 +35,9 @@ DEFAULT_URUN_TTS_VOICE = "Ryan"
 uRun validates voices server-side against the model's published ``voices``
 list (``GET /v1/models``) and answers a ``400`` naming the accepted set, so
 this default is a convenience only — any voice string is accepted here and
-checked by the server, the one canonical validation path.
+checked by the server, the one canonical validation path. Models whose voice
+is fixed at deploy time refuse a per-request voice; set ``voice=None`` for
+them and the request omits the field.
 """
 
 URUN_TTS_SAMPLE_RATE = 24000
@@ -57,6 +59,8 @@ class UrunTTSService(OpenAITTSService):
     - Any voice string. uRun validates voices server-side against the
       model's published list and answers a ``400`` naming the accepted set,
       so this service does not copy the list client-side.
+    - ``voice=None`` for models whose voice is fixed at deploy time: the
+      request then carries no ``voice`` field, which those models require.
     - A ``start()`` warning when the pipeline's negotiated output rate is
       not 24 kHz: the service keeps the lane's native 24 kHz (its explicit
       default disables the base's adopt-the-pipeline-rate behaviour), so
@@ -143,15 +147,18 @@ class UrunTTSService(OpenAITTSService):
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
         """Generate speech from text using uRun's ``/v1/audio/speech`` lane.
 
-        This is the base ``OpenAITTSService.run_tts`` with exactly one check
-        removed: the client-side allowlist that rejects voices outside
-        OpenAI's ``alloy``/``ash``/... list before any request is made. uRun
-        serves its own voices (``Ryan`` among them), and validates voice
+        This is the base ``OpenAITTSService.run_tts`` with two changes. The
+        client-side allowlist that rejects voices outside OpenAI's
+        ``alloy``/``ash``/... list before any request is made is removed:
+        uRun serves its own voices (``Ryan`` among them), and validates voice
         membership server-side against the model's published list, answering
         a ``400`` that names the accepted set — the one canonical validation
-        path. Everything else (request shape, streaming, error frames)
-        matches the base implementation; a server ``400`` additionally
-        surfaces the server's own message rather than a generic one.
+        path. And a ``None`` voice omits the ``voice`` field instead of
+        failing, for models whose voice is fixed at deploy time (they answer
+        a ``400`` to any per-request voice). Everything else (request shape,
+        streaming, error frames) matches the base implementation; a server
+        ``400`` additionally surfaces the server's own message rather than a
+        generic one.
 
         Args:
             text: The text to synthesize into speech.
@@ -161,15 +168,13 @@ class UrunTTSService(OpenAITTSService):
             Frame: Audio frames containing the synthesized speech data.
         """
         voice = assert_given(self._settings.voice)
-        if voice is None:
-            yield ErrorFrame(error="uRun TTS voice must be specified")
-            return
         try:
             # Setup API parameters
             create_params = {
                 "input": text,
                 "model": self._settings.model,
-                "voice": voice,
+                # NOT_GIVEN drops the field from the request body.
+                "voice": NOT_GIVEN if voice is None else voice,
                 "response_format": "pcm",
             }
 

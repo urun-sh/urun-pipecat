@@ -4,6 +4,24 @@ All notable changes to this project are documented in this file. The format
 is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `UrunRealtimeVoiceService` works in the standard Pipecat pipeline shape
+  with context aggregators on the `voice-agent` endpoint. The endpoint
+  owns its turns and reports it on `session.created`
+  (`turn_detection.create_response: true`); the service now reads that
+  and stops sending `response.create` and `conversation.item.truncate`,
+  which the endpoint refuses. Its non-fatal refusals
+  (`duplex_engine_owns_turns`, `item_not_found`) no longer end the
+  session — Pipecat treats every error event as fatal, so the first user
+  turn used to kill the receive loop. Every other error event stays
+  fatal.
+- A closed session surfaces one error instead of one per audio frame:
+  once a send meets the closed connection, later sends are dropped until
+  the pipeline stops.
+
 ## [0.1.2] — Unreleased
 
 ### Fixed

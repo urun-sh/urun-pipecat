@@ -2,27 +2,27 @@
 
 PRFAQ | Rewritten December 14, 2026 | Launch: December 17, 2026
 
-Every claim and snippet below was checked against prod `https://inference.urun.sh/v1` on December 14, 2026, using a normal organization key and clean installs. The sources are [`launch-readiness-2026-12-17.md`](launch-readiness-2026-12-17.md) §3 and §8. Anything prod could not back with a read is left out, including speech-to-text: no STT model on prod returned a transcript.
+**Scope.** At launch, uRun supports one product here: the `voice-agent` realtime session, in which uRun runs the whole speech-in, speech-out cascade. Individual models (chat, speech recognition, speech generation) are not supported products at launch, even where `GET /v1/models` lists them. This text does not describe them.
+
+Every claim and snippet below was checked against prod (`wss://inference.urun.sh/v1/realtime?model=voice-agent`) on December 14, 2026, using a normal organization key and clean installs of the published packages. The runs are in [`launch-readiness-2026-12-17.md`](launch-readiness-2026-12-17.md) §8.
 
 ## Press release
 
-**Put uRun's voice agent, Qwen3.8 and Qwen3-TTS into the Pipecat and LiveKit agents you already run**
+**Talk to uRun's voice agent from the Pipecat and LiveKit apps you already run**
 
-December 17, 2026 — Python developers can now use uRun inside the voice agents they already run. uRun published two packages on PyPI:
+December 17, 2026 — Python developers can now add uRun's voice agent to a Pipecat pipeline or a LiveKit room. uRun published two packages on PyPI:
 
-- `urun-pipecat`, for Pipecat pipelines
-- `urun-livekit`, for LiveKit Agents workers
+- `urun-pipecat`, which adds a Pipecat service;
+- `urun-livekit`, which adds a LiveKit Agents model.
 
-Each package connects to uRun's `voice-agent` realtime session: speech goes in, speech comes back, and the session detects turns itself. Pipecat pipelines can also use uRun's Qwen3.8 for chat and Qwen3-TTS for speech, one service at a time, keeping their own tools and conversation logic. LiveKit workers can call the same two models through LiveKit's OpenAI plugin.
+Both connect to uRun's `voice-agent` realtime session. Your app sends the user's speech. uRun detects the end of each turn, generates the reply and streams it back as speech, with its transcript.
 
-To try Qwen3.8 in an existing Pipecat pipeline, change three things on your chat service: the base URL, the API key and the model. To try the voice agent in LiveKit, pass `urun_livekit.RealtimeModel()` as your session's model.
-
-Everything runs on your uRun API key. No OpenAI key is required.
+The voice agent replaces your speech recognizer, language model and voice in one step. Your transport, rooms and participants stay as they are. Everything runs on your uRun API key. No OpenAI key is required.
 
 ## Customer FAQ
 
 **1. Who is this for?**
-Developers who already have a Pipecat pipeline or a LiveKit agent and want to try uRun without rewriting transport, business logic or tools.
+Developers who already run a Pipecat pipeline or a LiveKit agent and want a hosted speech-to-speech agent without rewriting their transport or room setup.
 
 **2. What do I install?**
 
@@ -35,31 +35,7 @@ Set `URUN_API_KEY` on the server. Create a key in the uRun console: https://cons
 
 **3. What do I change in Pipecat?**
 
-For chat, keep Pipecat's standard `OpenAILLMService` and point it at uRun:
-
-```python
-import os
-from pipecat.services.openai.llm import OpenAILLMService
-
-llm = OpenAILLMService(
-    base_url="https://inference.urun.sh/v1",
-    api_key=os.environ["URUN_API_KEY"],
-    settings=OpenAILLMService.Settings(model="qwen3.8-27b:nvfp4"),
-)
-```
-
-Qwen3.8 is a reasoning model. The stock service drops the reasoning text and speaks only the answer. Tool calls stream in the usual OpenAI shape.
-
-Alternatively, use the uRun services. They read `URUN_API_KEY` and default to the models uRun serves:
-
-```python
-from urun_pipecat import UrunLLMService, UrunTTSService
-
-llm = UrunLLMService()  # qwen3.8-27b:nvfp4; reasoning arrives as thought frames, never spoken
-tts = UrunTTSService()  # qwen3-tts-1.7b-base:bf16; 24 kHz mono PCM16 in the model's fixed voice
-```
-
-For the speech-to-speech session, which replaces STT, LLM and TTS together:
+Put the voice-agent service between your transport's input and output:
 
 ```python
 from urun_pipecat import UrunRealtimeVoiceService
@@ -67,11 +43,17 @@ from urun_pipecat import UrunRealtimeVoiceService
 service = UrunRealtimeVoiceService(model="voice-agent")
 ```
 
-`python -m urun_pipecat.examples.mic` runs that session with your microphone and speakers.
+```python
+pipeline = Pipeline([transport.input(), service, transport.output()])
+```
+
+The service sends every audio frame from the transport and plays the replies that come back. The session does its own turn detection, so the pipeline needs no local voice-activity detector. `model="voice-agent"` is also the service's default.
+
+`python -m urun_pipecat.examples.mic` runs it with your microphone and speakers.
 
 **4. What do I change in LiveKit?**
 
-For the voice agent, set the session's model:
+In your worker's entrypoint, make the session's model `RealtimeModel`:
 
 ```python
 from livekit.agents import APIConnectOptions, Agent, AgentSession
@@ -83,102 +65,72 @@ async def entry(ctx):
     await session.start(room=ctx.room, agent=Agent(instructions=""))
 ```
 
-`python -m urun_livekit.examples.native_room dev` runs a complete worker. A participant joins with a LiveKit room token.
+`RealtimeModel` dials `model=voice-agent` by default. `python -m urun_livekit.examples.native_room dev` runs a complete worker against a LiveKit server. A participant joins with a LiveKit room token. `python -m urun_livekit.examples.native_room console` runs it locally with no server.
 
-To use uRun for chat and speech in a session that keeps your own speech recognizer, use LiveKit's OpenAI plugin:
+**5. What does the voice agent do, and what doesn't it do?**
 
-```python
-import os
-from openai import NOT_GIVEN
-from livekit.plugins import openai
+It takes the user's speech continuously, decides on the server when a turn ends, and streams back the spoken reply with its transcript.
 
-hub = {"api_key": os.environ["URUN_API_KEY"],
-       "base_url": "https://inference.urun.sh/v1"}
-llm = openai.LLM(model="qwen3.8-27b:nvfp4", **hub)
-tts = openai.TTS(model="qwen3-tts-1.7b-base:bf16", voice=NOT_GIVEN,  # the model's voice is fixed
-                 response_format="pcm", sample_rate=24000, **hub)
-```
+Limits today:
+- In LiveKit, `RealtimeModel` does not send `Agent.instructions`, tools or local chat history to the session, and it has no function calling.
+- `RealtimeModel` returns the assistant's transcript, not the user's.
+- `RealtimeModel` does not support barge-in: speaking over a reply does not cut it off.
+- A new session can wait in a capacity queue before it starts. The server sends `session.queued` while it waits. On December 14, three of eight LiveKit sessions (20:42–20:43Z) waited 20–30 s or more. The user's speech, sent during the wait, got no reply before the user left. Sessions at 20:48–20:50Z started in under 0.4 s.
+- In testing on December 14, one of the first four Pipecat sessions (19:21Z) returned no reply and no error; the next four all answered. If a session stays silent, reconnect.
 
-Pass both to `AgentSession(stt=<your STT>, llm=llm, tts=tts, ...)`. `openai.LLM` names the client, not the provider: Qwen runs on uRun.
+**6. How fast is it?**
 
-**5. What does the voice-agent session do, and what doesn't it do?**
+On December 14, the first reply audio arrived 0.72 s after the user stopped speaking (raw session, warm).
 
-It takes continuous speech, detects turns on the server and streams back spoken replies with their transcript. It binds its behavior when it connects. Current limitations:
-- In LiveKit it does not take `Agent.instructions`, tools or local chat history.
-- It returns the assistant's transcript, not the user's.
-- `RealtimeModel` does not support barge-in.
+**7. What happens on errors?**
 
-For tools, use the separate chat model in Pipecat.
+- A bad key is refused when the session connects (HTTP 401). In Pipecat, the refusal reaches your pipeline as an `ErrorFrame` ("server rejected WebSocket connection: HTTP 401").
 
-**6. Which models can I use?**
+**8. What will it cost?**
 
-| Speech to speech | Chat | Speech generation |
-|---|---|---|
-| `voice-agent`: realtime session at `wss://inference.urun.sh/v1/realtime?model=voice-agent` | `qwen3.8-27b:nvfp4`: 262,144-token context, reasoning, tool calls | `qwen3-tts-1.7b-base:bf16`: one fixed voice; send no `voice` (a request with one gets a 400) |
+The voice agent bills per session-minute; see https://urun.sh/pricing. LiveKit hosting is separate.
 
-`GET https://inference.urun.sh/v1/models` with your key lists the chat and speech models and whether each is ready. The `voice-agent` session is not in that list.
+**9. Where do I start or send feedback?**
 
-**7. How fast is it, and what about cold starts?**
-
-Measured warm on December 14:
-
-| Path | Latency |
-|---|---|
-| Qwen3.8 | first token in 0.2–0.6 s |
-| A short TTS phrase | 1.3–1.8 s end to end |
-| The voice agent | first reply audio 0.7 s after the user stops speaking |
-
-Models scale to zero after several minutes idle. The next request then waits for the model to start, and the endpoint answers `503 model_warming` ("the model is starting; retry shortly") until it is up.
-
-On December 14, recovery from zero took:
-- Qwen3.8: about 12 minutes once (745 s).
-- Qwen3-TTS: about 4.5 minutes once, and about 20 minutes later that day (19:13–19:33Z).
-
-During those 20 minutes, `UrunTTSService` gave up with the `503` after about 349 s on each attempt. Retry on `503`, and give the first request of a session a generous timeout.
-
-**8. What happens on errors?**
-
-- A bad key gets `401`.
-- An unknown model id gets `404 model_not_found` with the id in the message.
-- The Pipecat services surface both as `ErrorFrame`s, with the server's message.
-
-**9. What will it cost?**
-
-The voice agent bills per session-minute, as listed at https://urun.sh/pricing. Each model bills from the same credit balance. LiveKit hosting is separate.
-
-**10. Where do I start or send feedback?**
-
-Install either package from PyPI and run the example its README starts with. Send feedback through the uRun console.
+Install either package from PyPI and run the voice-agent example its README starts with. Send feedback through the uRun console.
 
 ## Internal FAQ
 
 **What is proven as of December 14?**
 
-All runs used published packages, clean installs in uRun sandboxes, and prod with a normal key:
+All runs used published packages (urun-pipecat 0.1.2, urun-livekit 0.1.1), clean installs in uRun sandboxes, and prod with a normal key:
 
 - `urun-pipecat` 0.1.2 installs on Python 3.11–3.13 with pipecat-ai 1.11.0, 1.17.0 and 1.18.0.
 - `urun-livekit` 0.1.1 installs on Python 3.12–3.13 with livekit-agents 1.8.13.
-- Qwen3.8 streams through `UrunLLMService` and through stock `OpenAILLMService`, with reasoning kept out of the spoken text. It streamed a `get_weather` tool call and answered the tool result on the next request.
-- The voice-agent session answered through `UrunRealtimeVoiceService` (3.7–7.4 s of reply audio). One of four runs, at 19:21Z, returned no reply audio and no error. In LiveKit, the `native_room` worker joined a room on a local LiveKit server and produced 33 s of agent audio.
-- Qwen3-TTS returned audio with no `voice` field, through `UrunTTSService` (#26 + #27 defaults) and through LiveKit `openai.TTS(voice=NOT_GIVEN)`.
-- Every snippet in this text ran verbatim against prod at 19:33–19:34Z. Results are in [`launch-readiness-2026-12-17.md`](launch-readiness-2026-12-17.md) §8.
+- The FAQ 3 snippet answered recorded speech through `UrunRealtimeVoiceService` against prod, four times out of four at 20:39–20:41Z. The FAQ 4 snippet, run as a worker on a local LiveKit server, answered a participant's recorded speech in the room, four times out of eight (§8). Every failure came from the capacity queue or from the worker not joining in time; none produced an error. Run results are in report §8.
+- A bad key is refused with 401 on the session's WebSocket upgrade, and Pipecat surfaces it as an `ErrorFrame`.
+
+**How does `voice-agent` relate to `sense-latest:bf16`?**
+
+They are not interchangeable, and this text names only `voice-agent`. Prod reads at 20:51–20:52Z:
+- `GET /v1/models` lists four ids. `sense-latest:bf16` is `ready: true` with 2 runtimes. `parakeet-tdt-0.6b-v3:bf16`, `qwen3-tts-1.7b-base:bf16` and `qwen3.8-27b:nvfp4` are `ready: false` with 0 runtimes. `voice-agent` is not listed.
+- `wss://inference.urun.sh/v1/realtime?model=voice-agent` answered speech anyway. The server's `session.dialing` and `session.ready` events name the model `voice-agent`. It transcribed the input ("Hello from Urun. This is a launch test of speech synthesis.") and replied with 5.44 s of audio ("Hey there! Nice to hear from you. …").
+- The same endpoint with `model=sense-latest:bf16` accepted the upgrade. Its `session.dialing` named `sense-latest:bf16`. Then it sent nothing after `conversation.created`: no commit, transcript or audio for the same speech in 27 s.
+- The pricing page lists them as separate products: "Voice agent realtime session" per session-minute, and "Sense realtime" at its own rate.
+
+`voice-agent` is the id the packages use (`DEFAULT_MODEL` / `DEFAULT_URUN_VOICE_MODEL`) and the only one that answered speech. What serves it behind the endpoint is not visible from the public API.
 
 **What is deliberately not claimed?**
 
-- **Speech-to-text.** `nemotron-3.5-asr:fp16` returns 404. `parakeet-tdt-0.6b-v3:bf16` is listed, but it returns `503 model_not_serving` on batch and `queue_timeout` on the realtime session.
-- **A cascaded STT → LLM → TTS conversation** in either framework.
-- **macOS.** Only Linux was tested.
-- **`@urun-sh/agents-js`.** It is not on npm.
-- **livekit-agents 1.9.** Two retry tests fail on it, and the package pins 1.8.13.
-- **Rates for Qwen3.8 and Qwen3-TTS.** They are not on the pricing page.
+- Individual models (chat, STT, TTS), or swapping one of them into an existing cascade. They are out of scope at launch.
+- Tools or system instructions through the voice agent.
+- Barge-in in LiveKit.
+- A bound on the voice-agent session's start-up wait. It is not listed in `/v1/models`, so its readiness cannot be read there, and its capacity queue held sessions for 20–30 s or more at 20:42–20:43Z.
+- macOS: only Linux was tested.
+- `@urun-sh/agents-js`: it is not on npm.
+- livekit-agents 1.9: two retry tests fail on it, and the package pins 1.8.13.
 
 **What must be true before this text is published?**
 
-1. Release `urun-pipecat` 0.1.3 containing urun-pipecat#26 (omit `voice`) and #27 (defaults to the served models). The `UrunTTSService()` line in FAQ 3 needs both; 0.1.2 defaults to TTS and STT models that prod does not serve.
-2. Re-read `GET /v1/models` on launch morning. Every model named above must still be listed, and a warm request must answer.
-3. Keep at least one replica of `qwen3.8-27b:nvfp4` and `qwen3-tts-1.7b-base:bf16` warm from launch morning. If that is not done, add the FAQ 7 cold-start numbers to the docs too, not only here, because a first-time user will hit them.
-4. If anyone changes scale-to-zero or minimum replicas before launch, re-measure FAQ 7.
+1. `urun-livekit` 0.1.2 on PyPI. Its README creates the join token with the package's own `token` command, while 0.1.1's README needs the LiveKit CLI (`lk token create`).
+2. Re-run both snippets against prod on launch morning.
+3. Runtime Eng decides on the voice-agent capacity queue (FAQ 5): raise capacity or bound the wait with an error, or keep the FAQ 5 text as written.
 
 **What would change this text?**
 
-The first STT model that returns a transcript on prod. Add it to the table, add `UrunSTTService` and `urun_livekit.STT` back to FAQ 3 and 4, and re-run the cascaded examples before saying so.
+A ruling that individual models are supported products. Until then, this text covers the voice agent only.

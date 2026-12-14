@@ -15,76 +15,59 @@ Sandboxes:
 |---|---|
 | `s7e5840dd95665d6618819e99eb7d94d1` | Pipecat installs, live lane probes, urun-ts |
 | `s53092ead4e8b74a0cf8bf322b29332ce` | LiveKit installs, livekit-server room, secret scans |
+| `s57e3f8fc122a9ff686795a57ebfc50aa` | Voice-agent PRFAQ snippet runs 1–5 and Pipecat runs (§8). The hub reclaimed it at about 20:47Z, so its logs are gone; the rows in §8 were captured from its output before that |
+| `sa0212110921e0f2caae97c2834d0785f` | Voice-agent LiveKit runs 6–8, `voice-agent` / `sense-latest:bf16` comparison (§8) |
 
-PRFAQ: [`prfaq.md`](prfaq.md), a full rewrite that claims only what prod serves today. It replaces the November 25 draft.
+PRFAQ: [`prfaq.md`](prfaq.md), a full rewrite that covers only the voice-agent realtime session. It replaces the November 25 draft.
 
 ---
 
-## 0. LAUNCH BLOCKER: prod serves no STT
+## 0. Launch scope
 
-No speech-to-text model on prod returns a transcript. Every cascaded example (STT → LLM → TTS) in both frameworks, and every PRFAQ promise of "uRun transcription", fails today.
+The launch supports one product: the `voice-agent` realtime session, in which uRun runs the whole speech-in, speech-out cascade. Individual models (chat, STT, TTS) are not supported products at launch, even where `GET /v1/models` lists them. Per-model services and their package defaults (`UrunLLMService`, `UrunTTSService`, `UrunSTTService`, `urun_livekit.STT`, agents-js STT and TTS) are out of scope for launch.
 
-Exact calls, 2026-12-14, sandbox `s7e…`, script `t9_stt.py`. Audio is 4.24 s of 24 kHz mono PCM16 speech.
+The launch therefore needs only the voice-agent path:
+- Pipecat: `UrunRealtimeVoiceService` in `urun-pipecat` 0.1.2, which is on PyPI.
+- LiveKit: `urun_livekit.RealtimeModel` in `urun-livekit` 0.1.1, which is on PyPI.
 
-```
-18:53:27Z GET  /v1/models  parakeet-tdt-0.6b-v3:bf16  {"ready": false, "ready_runtimes": 0}
-18:53:27Z GET  /v1/models  qwen3-tts-1.7b-base:bf16   {"ready": true,  "ready_runtimes": 1}
-18:53:27Z GET  /v1/models  qwen3.8-27b:nvfp4          {"ready": true,  "ready_runtimes": 1}
-18:53:27Z GET  /v1/models  sense-latest:bf16          {"ready": true,  "ready_runtimes": 2}
-          (nemotron-3.5-asr:fp16 is not listed)
-
-18:53:27Z POST /v1/audio/transcriptions model=nemotron-3.5-asr:fp16
-          -> 404 {"type":"invalid_request_error","code":"model_not_found",
-                  "message":"The model 'nemotron-3.5-asr:fp16' does not exist or you do not have access to it."}
-18:53:27Z WS   wss://inference.urun.sh/v1/realtime?intent=transcription&model=nemotron-3.5-asr%3Afp16
-          -> server rejected WebSocket connection: HTTP 404 (0.1 s)
-18:53:28Z POST /v1/audio/transcriptions model=parakeet-tdt-0.6b-v3:bf16
-          -> 503 {"type":"model_unavailable","code":"model_not_serving",
-                  "message":"the model is not being served right now"}
-18:53:58Z WS   wss://inference.urun.sh/v1/realtime?intent=transcription&model=parakeet-tdt-0.6b-v3%3Abf16
-          -> session.queued, session.queued, error after 30.7 s:
-             {"type":"server_error","code":"queue_timeout",
-              "message":"the request timed out waiting for a member to serve it"}
-```
-
-The same results hold through the packages:
-- urun-pipecat 0.1.2's README recorded example, with defaults: `RuntimeError: … Error connecting to OpenAI Realtime STT: server rejected WebSocket connection: HTTP 404`.
-- With parakeet as the default (urun-pipecat#27): no transcript arrives. The pipeline then runs the LLM on an empty user turn, and fails as described in §2, item 4.
-
-Status:
-- The launch text claims no STT ([`prfaq.md`](prfaq.md)).
-- Package defaults move to the models prod lists in urun-pipecat#27, urun-livekit#19 and urun-ts#927, which are ready for review. Parakeet still needs serving replicas before anyone claims STT.
-
-TTS has the same gap in a smaller form. `qwen3-tts-customvoice:bf16`, the default in all three packages, is not served (404 `model_not_found`). The only TTS model, `qwen3-tts-1.7b-base:bf16`, refuses any request carrying `voice` (400 "this model does not accept a per-request voice; its voice is fixed at deploy time"). Before urun-pipecat#26 and urun-ts#926, neither package could omit `voice`.
+Both ran verbatim against prod on 2026-12-14 (§8). What this test plan measured for individual models is kept in §9 for reference; none of it blocks the launch.
 
 ## 1. Blockers and owners
 
+Launch blockers (voice-agent path only):
+
 | # | Blocker | Evidence | Owner | Path |
 |---|---|---|---|---|
-| B1 | No STT on prod | §0 | Runtime Eng | Give an STT model serving replicas (parakeet is the one listed). Until then, all launch text leaves STT out |
-| B2 | Default TTS model not served; base model refuses `voice` | §0, T2 | Packages | Fixed by urun-pipecat#26 + #27 (needs a 0.1.3 release) and urun-ts#926 + #927 |
-| B3 | Scale-to-zero cold start beyond every SDK timeout | §3 T7 | Runtime Eng | Keep a minimum of one replica for launch models from Wed until after launch |
-| B4 | `urun-livekit` 0.1.2 failed to publish (trusted-publisher error on the tag run); PyPI has 0.1.1 | `pip index versions urun-livekit` → 0.1.1 | Repo admin | Fix the PyPI trusted publisher, re-run the tag workflow (a human publishing action) |
-| B5 | `@urun-sh/agents-js` is not on npm | `npm view @urun-sh/agents-js` → E404 | Repo admin | Needs an npm publisher and a workflow edit; until then the PRFAQ must not mention JS |
-| B6 | All CI calls reusable workflows in a private repo (`urun-sh/dagger-pipeline`) | `.github/workflows/{pr,main,tag}.yml` | Repo admin | Must be resolved before any visibility flip, or the required check `pipeline / gate` and tag publishing stop working |
-| B7 | README links to the private `urun-sh/examples` repository (rtvi-voice-client) | urun-pipecat README L297, L320 | Repo admin | Publish that repo or drop the links |
-| B8 | macOS install and import unverified | T1 | Anyone with a Mac (about 10 min) | `uv venv --python 3.12 && uv pip install urun-pipecat urun-livekit` and import both; record the result here |
+| L1 | `urun-livekit` 0.1.2 failed to publish (trusted-publisher error on the tag run); PyPI has 0.1.1, whose README needs the LiveKit CLI to create a join token | `pip index versions urun-livekit` → 0.1.1 | Repo admin | Fix the PyPI trusted publisher, re-run the tag workflow (a human publishing action) |
+| L2 | `@urun-sh/agents-js` is not on npm. A launch blocker only if JS is in launch scope; the PRFAQ does not mention it | `npm view @urun-sh/agents-js` → E404 | Repo admin | Needs an npm publisher and a workflow edit |
+
+Launch risk on the voice-agent path (owner decides whether it blocks):
+
+| # | Risk | Evidence | Owner | Path |
+|---|---|---|---|---|
+| R1 | The voice-agent capacity queue held new sessions for 20–30 s or more at 20:42–20:43Z. Speech sent during the wait got no reply and no error | §2, item 5; §8 LK3–LK5 | Runtime Eng | Raise capacity or bound the wait with an error before launch; otherwise the PRFAQ's FAQ 5 text stands |
+
+Not launch blockers, but required before the repositories go public (§6):
+
+| # | Item | Evidence | Owner | Path |
+|---|---|---|---|---|
+| F1 | All CI calls reusable workflows in a private repo (`urun-sh/dagger-pipeline`) | `.github/workflows/{pr,main,tag}.yml` | Repo admin | Resolve before any visibility flip, or the required check `pipeline / gate` and tag publishing stop working |
+| F2 | README links to the private `urun-sh/examples` repository (rtvi-voice-client) | urun-pipecat README L297, L320 | Repo admin | Publish that repo or drop the links |
+| F3 | macOS install and import unverified | T1 | Anyone with a Mac (about 10 min) | `uv venv --python 3.12 && uv pip install urun-pipecat urun-livekit` and import both; record the result here. The PRFAQ claims Linux only until then |
 
 ## 2. Findings that are not blockers
 
-1. **livekit-agents 1.9.2** (current minor): urun-livekit's suite has 2 failures, the same on 0.1.1 and main:
+1. **A voice-agent session can stay silent.** One of four `UrunRealtimeVoiceService` runs (19:21Z) got no reply audio and no error event within 23 s of the user's speech, using the same input that worked at 19:13Z and 19:34Z. The four runs at 20:39–20:41Z all answered. This is a Runtime Eng item: a silent session should at least emit an error. The PRFAQ states it (FAQ 5).
+2. **`voice-agent` is not in `GET /v1/models`.** Its readiness and cold-start behavior cannot be read there, so the PRFAQ makes no cold-start claim for it.
+3. **`RealtimeModel` limits** (urun-livekit 0.1.1): `Agent.instructions`, tools and local chat history are not sent to the session; only the assistant's transcript is returned; no barge-in. The PRFAQ states them (FAQ 5).
+4. **livekit-agents 1.9.2** (current minor): urun-livekit's suite has 2 failures, the same on 0.1.1 and main:
    - `test_retry_after_failure_before_ack_re_delivers_held_audio`
    - `test_idle_drop_between_turns_retries_without_losing_the_next_turn`
 
-   Both raise `APIConnectionError: uRun realtime session closed unexpectedly`. The package pins `livekit-agents==1.8.13`, so installs are unaffected. Fix before widening the pin.
-2. **pipecat-ai 1.11.0 floor with live TTS.** The 1.11 TTS context has a 3 s stop-frame timeout (`stop_frame_timeout_s=3.0`). When time to first byte exceeds it, the context reports "completed with no audio" even though audio arrives. After three in a row (`max_consecutive_zero_audio_contexts=3`) the service is unusable. Today's TTS time to first byte is 1.3–20 s. 1.18.0 is fine.
-3. **agents-js default `timeoutMs` 10000** is shorter than today's TTS wall time (15–26 s per utterance on first calls), so the first attempts time out.
-4. **A system-only chat request returns a misleading error.** Pipecat sends one when a user turn is empty. The response is a streamed `server_error` "the model is overloaded right now; retry shortly", while the same request with a user message streams normally (18:52Z, curl). Expected a 400, not an overload. This is a Runtime Eng item.
-5. **`sense-latest:bf16`** is listed with `ready: true` but answers a chat request by echoing the prompt. Keep it out of voice-agent docs.
-6. **`voice-agent`** (the realtime speech-to-speech session) works but is not in `GET /v1/models`. The PRFAQ rewrite says so explicitly.
+   Both raise `APIConnectionError: uRun realtime session closed unexpectedly` on the realtime path. The package pins `livekit-agents==1.8.13`, so installs are unaffected. Fix before widening the pin.
+5. **The voice-agent session has a capacity queue with no bound the client can see.** At 20:42–20:43Z, three LiveKit sessions in a row got `session.queued` for 20–30 s or more. One reached `session.created` after 29.6 s; two were still queued when the participant left after 33 s. Speech sent while queued got no reply, and no error was raised. Sessions at 20:48–20:50Z were admitted in under 0.4 s. This is a Runtime Eng item: report a queue position or ETA, or bound the wait with an error. The PRFAQ states it (FAQ 5).
+6. **`voice-agent` and `sense-latest:bf16` are different things on the realtime endpoint** (§8, T12). Only `voice-agent` answered speech. It answered at 20:51Z while the three other listed models had 0 runtimes, so its availability cannot be inferred from `/v1/models`.
 7. **Rate limiting:** a 40-request burst returned 40× 200, with no 429 and no `ratelimit` headers. The "rate limit" error path could not be exercised.
-8. **Qwen3.8's first content delta starts with `"\n\n"`.** Seen through both stock `OpenAILLMService` and `UrunLLMService`. Both correctly keep reasoning out of the spoken text, but TTS may speak a short pause at the start.
-9. **A voice-agent session can stay silent.** One of four `UrunRealtimeVoiceService` runs (19:21Z) got no reply audio and no error event within 23 s of the user's speech, using the same input that worked at 19:13Z and 19:34Z. This is a Runtime Eng item: a silent session should at least emit an error.
 
 ## 3. Test plan and results
 
@@ -104,64 +87,44 @@ Sandbox `s7e…`, `uv venv --python 3.X` plus `uv pip install` from PyPI, 2026-1
 | urun-livekit, py3.11 | FAIL (by design) | same |
 | urun-livekit, py3.12 | PASS | `__version__` 0.1.1, livekit-agents 1.8.13; `DEFAULT_BASE_URL, DEFAULT_MODEL, RealtimeModel, SAMPLE_RATE, STT` |
 | urun-livekit, py3.13 | PASS | same |
-| @urun-sh/agents-js, npm | FAIL | `npm error code E404` (B5) |
-| macOS (any) | NOT RUN | uRun sandboxes are linux only, and no macOS host was available. Both wheels are pure Python (`py3-none-any`), but their framework dependencies ship native wheels, so macOS needs one run on real hardware before the docs claim it. |
+| @urun-sh/agents-js, npm | FAIL | `npm error code E404` (L2) |
+| macOS (any) | NOT RUN | uRun sandboxes are linux only, and no macOS host was available. Both wheels are pure Python (`py3-none-any`), but their framework dependencies ship native wheels, so macOS needs one run on real hardware before the docs claim it (F3). |
 
-The coverage target was py3.10–3.13. The README floors (3.11 / 3.12) are deliberate; the PRFAQ rewrite states them (FAQ 2).
+The coverage target was py3.10–3.13. The README floors (3.11 / 3.12) are deliberate; the PRFAQ states them (FAQ 2).
 
-### T2: model lanes on prod (raw HTTP/WS)
+### T2: voice-agent session on prod (raw WS)
 
 Sandbox `s7e…`, `t2_lanes.py`.
 
 | Line | Result | Evidence |
 |---|---|---|
-| `GET /v1/models` | PASS | 4 models (see §0); 172–243 ms |
-| Chat `qwen3.8-27b:nvfp4`, streaming | PASS | TTFT 0.20 s, total 0.48 s once warm; `reasoning_content` separate from `content` |
-| Chat tool call | PASS | streamed `get_weather {"city":"Paris"}`; next request with the tool result answered |
-| TTS `qwen3-tts-customvoice:bf16` | FAIL | 404 `model_not_found` (B2) |
-| TTS `qwen3-tts-1.7b-base:bf16` with voice | FAIL | 400 "does not accept a per-request voice" |
-| TTS `qwen3-tts-1.7b-base:bf16` without voice | PASS | TTFB 5.35 s, 4.24 s of audio |
-| STT nemotron / parakeet | FAIL | §0 (B1) |
 | Realtime `voice-agent` (raw WS) | PASS | 6.24 s reply; first audio 0.72 s after end of speech; transcript "Hello! Thanks for the launch test…" |
 
-### T3: examples end to end against prod
+### T3: voice-agent examples end to end against prod
 
 | Line | Result | Evidence |
 |---|---|---|
-| Pipecat STT example (`examples.recorded`, defaults, 0.1.2) | FAIL | WS 404 (§0) |
-| Pipecat STT example with parakeet (#27) | FAIL | no transcript; see §2, item 4 (18:48Z, 18:49Z) |
-| Pipecat LLM: `UrunLLMService` qwen3.8 | PASS | 0.74 s, "Paris…", 161 reasoning chars emitted as thought frames, none spoken |
-| Pipecat LLM: stock `OpenAILLMService` + `base_url` | PASS | 0.66 s; reasoning dropped; leading `"\n\n"` (§2, item 8) |
-| Pipecat TTS: `UrunTTSService` 0.1.2 defaults | FAIL | customvoice 404 |
-| Pipecat TTS: `UrunTTSService(voice=None)` base model (#26) | PASS | 1.84 s and 1.92 s audio, no error frames; `voice="Ryan"` → 400 ErrorFrame |
 | Pipecat realtime: `UrunRealtimeVoiceService(model="voice-agent")` | PASS | 7.08 s reply audio, no errors |
 | LiveKit realtime: urun-livekit 0.1.1 `native_room` worker + livekit-server dev, scripted participant | PASS | agent joined; 33.36 s of agent audio, 293 voiced 10 ms frames (`s53…`, `t3_lk_participant.py`). The first-audio latency measurement was unreliable and is not reported. |
-| LiveKit STT (`urun_livekit.STT`) | BLOCKED (B1) | same lane as §0 |
-| LiveKit `openai.LLM` → qwen3.8 | PASS | 2.64 s, "The capital of France is Paris." |
-| LiveKit `openai.TTS` customvoice "Ryan" (Nov 25 PRFAQ, verbatim) | FAIL | 404 |
-| LiveKit `openai.TTS` base "Ryan" | FAIL | 400 fixed voice |
-| LiveKit `openai.TTS` base, `voice=openai.NOT_GIVEN` | PASS | 2.25 s audio in 3.0 s |
-| agents-js TTS `voice: null` (#926) | PASS | 2.16 s audio in 25.7 s; 2.00 s in 14.9 s (`timeoutMs: 60000`) |
-| agents-js TTS default `voice: 'Ryan'` | FAIL | `queue_timeout` (customvoice not served) |
 
 ### T4: November 25 PRFAQ snippets, verbatim
 
 | Snippet | Construct | Live |
 |---|---|---|
-| A (Pipecat services, L26–30) on 0.1.2 | PASS | FAIL: defaults refused (B1, B2) |
-| B (stock `OpenAILLMService`, L21) | PASS | PASS (T3) |
-| C (LiveKit, L36–50) on 0.1.1 + `livekit-agents[openai,silero]==1.8.13` | PASS; `TurnHandlingOptions` exists in 1.8.13 | FAIL: STT 404, TTS 404 |
+| A (Pipecat services, L26–30) on 0.1.2 | PASS | FAIL: individual models refused (§9) |
+| B (stock `OpenAILLMService`, L21) | PASS | PASS (§9) |
+| C (LiveKit cascade, L36–50) on 0.1.1 + `livekit-agents[openai,silero]==1.8.13` | PASS; `TurnHandlingOptions` exists in 1.8.13 | FAIL: STT 404, TTS 404 (§9) |
 
-The rewritten PRFAQ's snippets are in §8.
+All three describe individual models, which are out of scope; the rewritten PRFAQ drops them. Its snippets are in §8.
 
 ### T5: framework matrix (current and previous minor)
 
 | Line | Result | Evidence |
 |---|---|---|
 | pipecat-ai 1.18.0 (current) | PASS | construct; urun-pipecat suite 259 passed, 1 skipped |
-| pipecat-ai 1.17.0 (previous minor) | PASS | construct LLM/STT/TTS |
-| pipecat-ai 1.11.0 (declared floor) | PASS offline / partial live | suite 259 passed, 1 skipped; live TTS see §2, item 2 |
-| livekit-agents 1.9.2 (current) | FAIL (2 tests) | 51 passed / 2 failed on 0.1.1; 71 / 2 on main (§2, item 1); construct PASS |
+| pipecat-ai 1.17.0 (previous minor) | PASS | construct |
+| pipecat-ai 1.11.0 (declared floor) | PASS offline | suite 259 passed, 1 skipped |
+| livekit-agents 1.9.2 (current) | FAIL (2 tests) | 51 passed / 2 failed on 0.1.1; 71 / 2 on main (§2, item 4); construct PASS |
 | livekit-agents 1.8.13 (pinned) | PASS | 53 passed; construct PASS |
 | @livekit/agents 1.12.0 (agents-js) | PASS offline | `pnpm typecheck` clean, 54/54 tests, build OK |
 
@@ -169,28 +132,16 @@ The rewritten PRFAQ's snippets are in §8.
 
 | Line | Result | Evidence |
 |---|---|---|
-| Bad key, HTTP | PASS | 401 |
 | Bad key, realtime WS | PASS | upgrade refused, HTTP 401 |
-| Model not found | PASS | 404 `model_not_found`, clear message |
-| Model not serving | PASS (clear) | 503 `model_not_serving` (batch); realtime is `queue_timeout` after ~31 s, which a client cannot tell apart from overload |
-| Cold model | PASS (clear) | 503 `model_warming` "the model is starting; retry shortly" after 105 s |
+| Bad key, HTTP | PASS | 401 |
 | Rate limit | NOT REPRODUCIBLE | 40-request burst → 40× 200, no 429, no headers |
-| Pipecat surfaces errors | PASS | TTS 400 → `ErrorFrame`; STT 404 → fatal pipeline error with the server text |
 
-### T7: latency sanity (prod, warm unless noted)
+### T7: latency sanity (prod)
 
 | Lane | Observed |
 |---|---|
-| `GET /v1/models` | 172–243 ms |
-| qwen3.8 chat TTFT | 0.20–0.64 s; short completions 0.26–0.87 s total (`warm2.py`, 21 probes 18:36–18:50Z) |
-| TTS base, short input | 1.28–1.83 s total once warm; 7–20 s in the first five minutes after warm-up |
-| TTS base, 4.24 s utterance | TTFB 5.35 s |
-| `voice-agent` realtime | first audio 0.72 s after end of speech |
-| STT | none (B1) |
-| Cold start, qwen3.8 | first 200 after **745 s** (7 attempts) |
-| Cold start, TTS base | 1st (18:34Z): 503 `model_warming` at 105 s, first 200 about 4.5 min after the first request. 2nd (`ready:false` from about 19:08Z): `UrunTTSService` gave up with 503 after 349 s twice (19:13Z, 19:22Z), curl 503 at 105 s (19:31Z), first 200 at 19:33Z, so about 20 min |
-| Cold start, parakeet | never (0 replicas; probed for >15 min) |
-| Scale-down | qwen3.8, TTS and parakeet all `ready:false, ready_runtimes:0` by 18:34Z after ~7 min idle |
+| `voice-agent` realtime | first audio 0.72 s after end of speech (raw WS, T2) |
+| `voice-agent` start-up | no cold start observed. Admission was under 0.4 s except at 20:42–20:43Z, when the capacity queue held three sessions for 20–30 s or more (§2, item 5). Its readiness is not in `/v1/models` |
 
 ### T8: docs links
 
@@ -199,21 +150,21 @@ The rewritten PRFAQ's snippets are in §8.
 | `docs.pipecat.ai/client-sdk/introduction` | 404 → fixed to `/client/introduction` in urun-pipecat#25 |
 | README relative links on PyPI | broken → absolute GitHub URLs in urun-pipecat#25 |
 | `github.com/urun-sh/urun-pipecat`, `urun-livekit` links | 404 while the repos are private (resolve on flip) |
-| `github.com/urun-sh/examples` | private repo (B7) |
-| urun-livekit 0.1.1 PyPI README | documents `lk token create`; main documents the 0.1.2 `token` command (resolves when 0.1.2 publishes) |
+| `github.com/urun-sh/examples` | private repo (F2) |
+| urun-livekit 0.1.1 PyPI README | documents `lk token create`; main documents the 0.1.2 `token` command (resolves when 0.1.2 publishes, L1) |
 | All other external links (console, docs.urun.sh, livekit, astral, pypi, sense-sdk) | 200 |
 
 ## 4. PRs opened from this test plan
 
-| PR | Kind | State at writing |
+| PR | Kind | State |
 |---|---|---|
-| urun-sh/urun-pipecat#25 | OSS readiness: PyPI README, links, internal refs, CODEOWNERS | CLEAN |
-| urun-sh/urun-pipecat#26 | Bug fix: `voice=None` omits the field for fixed-voice TTS | CLEAN |
-| urun-sh/urun-pipecat#27 | Defaults → served models: parakeet / base TTS / no voice (stacked on #26) | ready for review |
-| urun-sh/urun-livekit#18 | OSS readiness: gitleaks lane + allowlist, internal comments, CODEOWNERS | CLEAN |
-| urun-sh/urun-livekit#19 | STT default → parakeet | ready for review |
-| urun-sh/urun-ts#926 | Bug fix: agents-js TTS `voice: null` omits the field | CI running |
-| urun-sh/urun-ts#927 | agents-js defaults → served models (depends on #926) | ready for review |
+| urun-sh/urun-pipecat#25 | OSS readiness: PyPI README, links, internal refs, CODEOWNERS | open, CLEAN |
+| urun-sh/urun-livekit#18 | OSS readiness: gitleaks lane + allowlist, internal comments, CODEOWNERS | open, CLEAN |
+| urun-sh/urun-pipecat#26 | `voice=None` omits the field for fixed-voice TTS | closed: individual models out of scope |
+| urun-sh/urun-pipecat#27 | Defaults → individually served models | closed: same |
+| urun-sh/urun-livekit#19 | STT default → parakeet | closed: same |
+| urun-sh/urun-ts#926 | agents-js TTS `voice: null` omits the field | closed: same |
+| urun-sh/urun-ts#927 | agents-js defaults → individually served models | closed: same |
 
 ## 5. OSS readiness
 
@@ -226,8 +177,8 @@ The rewritten PRFAQ's snippets are in §8.
 | CONTRIBUTING / SECURITY.md | present; security contact is the urun.sh/contact page |
 | CODEOWNERS | missing → added in #25 (`* @mpups`; replace with a team when one exists) |
 | Secret scan, full history | gitleaks: 0 findings |
-| Internal refs | removed in #25: an internal planning doc (`docs/upstream/pipecat-community-listing.md`), private-repo mentions in AGENTS.md, a CI comment, and a deploy comment. Remaining: `.github/workflows/*.yml` header comments name an internal design doc. These files are frozen and need a human edit (B6). |
-| CI, fork PRs | `pull_request` (not `pull_request_target`); fork PRs get a read-only token and no secrets. `secrets: inherit` and `id-token: write` do not reach forks. All jobs call the private `dagger-pipeline` (B6). |
+| Internal refs | removed in #25: an internal planning doc (`docs/upstream/pipecat-community-listing.md`), private-repo mentions in AGENTS.md, a CI comment, and a deploy comment. Remaining: `.github/workflows/*.yml` header comments name an internal design doc. These files are frozen and need a human edit (F1). |
+| CI, fork PRs | `pull_request` (not `pull_request_target`); fork PRs get a read-only token and no secrets. `secrets: inherit` and `id-token: write` do not reach forks. All jobs call the private `dagger-pipeline` (F1). |
 
 ### urun-livekit
 
@@ -237,7 +188,7 @@ The rewritten PRFAQ's snippets are in §8.
 | README / CONTRIBUTING / SECURITY.md | present; SECURITY points to GitHub private reporting (enable it, see checklist) or urun.sh/contact |
 | CODEOWNERS | missing → added in #18 |
 | Secret scan, full history | gitleaks: 10 hits, all test HS256 fixtures (`env-secret-long-enough-for-hs256`, `arg-secret-long-enough-for-hs256`) in `tests/test_tokens.py`, commits a4cd88c0b8 and 8c67ef9ecd. False positives, allowlisted by exact value in #18's `.gitleaks.toml`; a positive control still fires. |
-| Internal refs | CI and deploy comments removed in #18; frozen workflow headers remain (B6) |
+| Internal refs | CI and deploy comments removed in #18; frozen workflow headers remain (F1) |
 | CI, fork PRs | same shape as urun-pipecat; #18 adds a `secrets` lane |
 
 ### urun-ts (agents-js)
@@ -258,9 +209,9 @@ The rewritten PRFAQ's snippets are in §8.
 Nothing in this report changed visibility or settings.
 
 Before flipping **urun-pipecat** and **urun-livekit**:
-1. B6: make `pr.yml`, `main.yml` and `tag.yml` work from a public repo. Either publish the reusable workflows or vendor them, and remove the internal-doc header comment (human edit; bots cannot write workflows).
+1. F1: make `pr.yml`, `main.yml` and `tag.yml` work from a public repo. Either publish the reusable workflows or vendor them, and remove the internal-doc header comment (human edit; bots cannot write workflows).
 2. Merge urun-pipecat#25 and urun-livekit#18.
-3. B7: publish `urun-sh/examples` or remove its two README links.
+3. F2: publish `urun-sh/examples` or remove its two README links.
 4. Decide on this `docs/launch/` directory: it records an internal launch process. Delete it or keep it, deliberately.
 5. Re-run gitleaks on the final `main` of each repo (`gitleaks git --redact`, plus `gitleaks dir`); expect 0 with the committed config.
 6. Settings to apply at flip, as their own reviewed step:
@@ -278,39 +229,74 @@ Before flipping **urun-pipecat** and **urun-livekit**:
 For **agents-js**: do not flip urun-ts. Create a public repo from filtered history, then:
 1. Add a LICENSE inside the package.
 2. Add CODEOWNERS and SECURITY.
-3. Set up the npm publisher (B5).
+3. Set up the npm publisher (L2).
 4. Repeat steps 5–9 above.
 
 ## 7. PRFAQ
 
-The November 25 draft was out of date in its dates and deliverables, and its models were not served: its snippets failed live (T4). [`prfaq.md`](prfaq.md) replaces it with a full rewrite. Every claim in the rewrite is backed by a read in this report, and every snippet ran verbatim (§8). Anything prod could not back is left out, and the rewrite's internal FAQ names it:
-- STT;
-- a cascaded conversation;
-- macOS;
-- agents-js;
-- livekit-agents 1.9;
-- chat and TTS rates.
+The November 25 draft described individual models (STT, chat, TTS) as products, and its snippets failed live (T4). [`prfaq.md`](prfaq.md) replaces it with a rewrite that covers only the voice-agent realtime session: Pipecat through `UrunRealtimeVoiceService`, LiveKit through `urun_livekit.RealtimeModel`. It keeps the session's real limits (no `Agent.instructions` or tools in LiveKit, no barge-in in `RealtimeModel`, the silent run). Every snippet in it ran verbatim against prod (§8). Its internal FAQ names what is deliberately not claimed: individual models, tools and instructions, barge-in in LiveKit, voice-agent cold starts, macOS, agents-js and livekit-agents 1.9.
 
-Publishing the rewrite requires urun-pipecat 0.1.3 (#26 + #27).
+Publishing it requires L1 (urun-livekit 0.1.2 on PyPI) and a re-run of both snippets on launch morning.
 
 ## 8. Rewritten PRFAQ snippets, verbatim, live
 
 Setup:
-- Sandbox `s53092ead4e8b74a0cf8bf322b29332ce`, Python 3.12, scripts `t10_prfaq_pc.py` and `t10_prfaq_lk.py`.
-- Each snippet is the exact text of [`prfaq.md`](prfaq.md), `exec`'d and then driven.
-- Pipecat: urun-pipecat built from #27 (#26 + defaults on served models), pipecat-ai 1.18.0.
-- LiveKit: urun-livekit 0.1.1, `livekit-agents[openai,silero]==1.8.13`.
+- Sandboxes `s57e3f8fc122a9ff686795a57ebfc50aa` (runs PC1–PC5, LK1–LK5) and `sa0212110921e0f2caae97c2834d0785f` (LK6–LK8, T12). Python 3.12, clean installs from PyPI: urun-pipecat 0.1.2 with pipecat-ai 1.18.0; urun-livekit 0.1.1 with livekit-agents 1.8.13 and livekit 1.2.1; livekit-server v1.14.0 in `--dev` mode.
+- Input: 4.24 s of recorded speech (24 kHz mono PCM16), the same file for every run.
+- FAQ 3 (`t11_va_pc.py`): the snippet text is `exec`'d verbatim, then the service is driven with the speech, paced at real time, followed by 2 s of silence and a 15 s listen. PASS means more than 0.5 s of reply audio and no `ErrorFrame`.
+- FAQ 4 (`t11_va_lk_worker.py`): the snippet is the worker's `entry` verbatim, run with `cli.run_app(WorkerOptions(entrypoint_fnc=entry))` under `dev`. A scripted participant (`t3_lk_participant.py`) joins a fresh room, publishes the speech as its microphone and records the agent's audio for 25 s. PASS means the agent joined and more than 0.2 s of voiced audio came back.
 
-| Snippet | 19:13Z | 19:21Z | 19:33–19:34Z (TTS warm again) |
-|---|---|---|---|
-| FAQ 3 stock `OpenAILLMService` | PASS 0.91 s | PASS 57.65 s | PASS 0.76 s |
-| FAQ 3 `UrunLLMService()` | PASS 0.90 s, 119 thought chars | PASS 9.31 s | PASS 0.66 s, 150 thought chars, none spoken |
-| FAQ 3 `UrunTTSService()` | FAIL 503 `model_warming` after 349 s | FAIL same | PASS 2.48 s audio |
-| FAQ 3 `UrunRealtimeVoiceService(model="voice-agent")` | PASS 3.72 s reply audio | FAIL: no reply audio, no error | PASS 7.44 s reply audio |
-| FAQ 4 `RealtimeModel` session | constructs | constructs | constructs (live room: T3, 33 s agent audio) |
-| FAQ 4 `openai.LLM` qwen3.8 | FAIL at 19:20Z: `APIConnectionError` after 4 attempts, each an `APITimeoutError` | PASS 0.86 s (19:28Z) | PASS 0.79 s |
-| FAQ 4 `openai.TTS(voice=NOT_GIVEN)` | — | FAIL `APITimeoutError` (TTS cold) | PASS 2.01 s audio in 4.0 s |
-| FAQ 8 bad key | PASS 401 → `ErrorFrame` | PASS | PASS |
-| FAQ 8 unknown model | PASS 404 `model_not_found` → `ErrorFrame` | PASS | PASS |
+| Run | Start (UTC) | Snippet | Result | Evidence |
+|---|---|---|---|---|
+| PC1 | 20:39:33 | FAQ 3 Pipecat | PASS | 6.52 s reply audio, no `ErrorFrame` |
+| PC2 | 20:39:57 | FAQ 3 Pipecat | PASS | 5.32 s reply audio, no `ErrorFrame` |
+| PC3 | 20:40:20 | FAQ 3 Pipecat | PASS | 5.20 s reply audio, no `ErrorFrame` |
+| PC4 | 20:40:43 | FAQ 3 Pipecat | PASS | 5.68 s reply audio, no `ErrorFrame` |
+| PC5 | 20:44:11 | FAQ 7 Pipecat, bad key | PASS | `ErrorFrame` "Error connecting: server rejected WebSocket connection: HTTP 401" (`t11_badkey_pc.py`) |
+| LK1 | 20:36:41 | FAQ 4 LiveKit | FAIL | the agent did not join the room within the participant's 30 s wait. It was the worker's first job, and its log was lost with the sandbox |
+| LK2 | 20:37:52 | FAQ 4 LiveKit | PASS | agent joined; 401 voiced 10 ms frames (4.0 s) of reply |
+| LK3 | 20:42:09 | FAQ 4 LiveKit | FAIL | agent joined; `session.queued` at +1 s and +21 s, never `session.created` before the participant left at +36 s; no reply, no error |
+| LK4 | 20:42:45 | FAQ 4 LiveKit | FAIL | agent joined; `session.queued` ×2, `session.created` after 29.6 s, after the speech; no reply before the participant left 3 s later |
+| LK5 | 20:43:19 | FAQ 4 LiveKit | FAIL | same as LK3 |
+| LK6 | 20:47:56 | FAQ 4 LiveKit, participant waits 40 s before speaking | PASS | `session.created` in 0.34 s; 81 voiced frames (0.8 s) |
+| LK7 | 20:49:13 | same | PASS | `session.created` in 0.28 s; 224 voiced frames (2.2 s) |
+| LK8 | 20:50:25 | same | PASS | `session.created` in 0.37 s; 297 voiced frames (3.0 s) |
 
-Every snippet passes once its model is warm. The failures came while a model was cold or slow (B3). At 19:20–19:22Z, `/v1/models` showed qwen3.8 as `ready: true`, yet LiveKit's LLM timed out and one stock Pipecat request took 57.65 s. There was also one voice-agent run with no reply and no error (§2, item 9).
+LiveKit runs LK1–LK5 used `t3_lk_participant.py`, which speaks 2 s after the agent joins. LK6–LK8 used `t11_lk_participant.py`, the same script with a 40 s wait (`PRE_SPEECH_WAIT=40`), so the agent's session is admitted before the user speaks. The participant's first-audio timer is not usable (negative values) and is not reported. "Voiced" counts 10 ms frames with a peak above 500.
+
+**T12: `voice-agent` vs `sense-latest:bf16`** (`t12_va_identity.py`, sandbox `sa02…`, raw WebSocket, same 4.24 s of speech, 3 s of silence, then 20 s of listening):
+
+| Time (UTC) | Read | Result |
+|---|---|---|
+| 20:51:44 | `GET /v1/models` | `sense-latest:bf16` ready, 2 runtimes. `parakeet-tdt-0.6b-v3:bf16`, `qwen3-tts-1.7b-base:bf16` and `qwen3.8-27b:nvfp4` `ready: false`, 0 runtimes. `voice-agent` not listed |
+| 20:51:44 | realtime `model=voice-agent` | `session.created`, then `session.dialing {"model": "voice-agent"}`; at +4.9 s, user transcript "Hello from Urun. This is a launch test of speech synthesis."; `session.ready {"model": "voice-agent"}`; 5.44 s of reply audio, transcript "Hey there! Nice to hear from you. I'm all set up and ready to go." |
+| 20:52:12 | realtime `model=sense-latest:bf16` | upgrade accepted; `session.created`, `session.dialing {"model": "sense-latest:bf16"}`, `session.media`, `conversation.created`; then nothing: no commit, transcript or audio in 27 s |
+
+## 9. Appendix: individual models (out of scope for launch)
+
+Kept for reference. None of this blocks the launch (§0).
+
+Prod `GET /v1/models` at 18:53Z listed:
+- `parakeet-tdt-0.6b-v3:bf16` (`ready: false`, 0 runtimes);
+- `qwen3-tts-1.7b-base:bf16` and `qwen3.8-27b:nvfp4` (`ready: true`, 1 runtime each);
+- `sense-latest:bf16` (`ready: true`, 2 runtimes).
+
+Measured on 2026-12-14:
+- **STT:** no model returned a transcript.
+  - `nemotron-3.5-asr:fp16` returned 404 `model_not_found` (batch) and HTTP 404 (realtime).
+  - `parakeet-tdt-0.6b-v3:bf16` returned 503 `model_not_serving` (batch) and `queue_timeout` after 30.7 s (realtime).
+- **TTS:**
+  - `qwen3-tts-customvoice:bf16`, the default in all three packages, is not served (404).
+  - `qwen3-tts-1.7b-base:bf16` refuses any request carrying `voice` (400 "its voice is fixed at deploy time"). Without `voice`, it answered in 1.3–1.8 s warm.
+- **Chat:** `qwen3.8-27b:nvfp4` streamed with TTFT 0.20–0.64 s warm and a separate `reasoning_content`; tool calls worked. Its first content delta starts with `"\n\n"`. A system-only request returns a misleading streamed `server_error` "model is overloaded".
+- **`sense-latest:bf16`** answers chat by echoing the prompt.
+- **Cold starts (scale-to-zero after ~7 min idle):**
+  - qwen3.8: first 200 after 745 s.
+  - TTS base: about 4.5 min once and about 20 min once (19:13–19:33Z). `UrunTTSService` gave up after 349 s.
+  - parakeet: never in more than 15 min.
+- **Package findings:**
+  - pipecat-ai 1.11's TTS stop-frame timeout (3 s) misreports slow TTS as "no audio".
+  - agents-js's default `timeoutMs` (10 s) is shorter than cold TTS.
+- Earlier runs of standalone chat and TTS snippets (stock `OpenAILLMService`, `UrunLLMService`, `UrunTTSService`, LiveKit `openai.LLM` and `openai.TTS`) all passed when warm at 19:33–19:34Z, and failed with 503 `model_warming` or timeouts while a model was cold. Scripts: `t2_lanes.py`, `t9_stt.py`, `t10_prfaq_pc.py`, `t10_prfaq_lk.py`.
+
+The fix and default PRs for these models (urun-pipecat#26/#27, urun-livekit#19, urun-ts#926/#927) are closed (§4).

@@ -224,7 +224,7 @@ class TestWebsocketUrl:
 
         uri, kwargs = await _connect_via_override(service, monkeypatch)
 
-        assert uri == f"{PARENT_URI}&model=nemotron-3.5-asr%3Afp16"
+        assert uri == f"{PARENT_URI}&model=parakeet-tdt-0.6b-v3%3Abf16"
         assert kwargs["additional_headers"]["Authorization"] == "Bearer urun_sk_x"
 
     async def test_model_id_with_colon_and_slash_is_fully_encoded(self, monkeypatch):
@@ -257,7 +257,7 @@ class TestWebsocketUrl:
         bare = URUN_REALTIME_URL
         uri, _ = await _connect_via_override(service, monkeypatch, uri=bare)
 
-        assert uri == f"{bare}?intent=transcription&model=nemotron-3.5-asr%3Afp16"
+        assert uri == f"{bare}?intent=transcription&model=parakeet-tdt-0.6b-v3%3Abf16"
 
     async def test_stale_model_and_intent_params_are_replaced_not_duplicated(self, monkeypatch):
         # A parent URI that already carries a model (or a foreign intent)
@@ -291,7 +291,7 @@ class TestWebsocketUrl:
 
         assert "trace=%FF" in uri
         assert "sid=%C3%A9" in uri
-        assert "intent=transcription&model=nemotron-3.5-asr%3Afp16" in uri
+        assert "intent=transcription&model=parakeet-tdt-0.6b-v3%3Abf16" in uri
 
     @pytest.mark.parametrize("blank_model", [None, "", "   "])
     async def test_empty_current_model_raises_at_connect(self, monkeypatch, blank_model):

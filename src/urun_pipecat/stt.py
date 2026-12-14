@@ -34,8 +34,8 @@ URUN_REALTIME_URL = "wss://inference.urun.sh/v1/realtime"
 """WebSocket URL of the hosted uRun realtime endpoint (transcription and
 voice-agent sessions)."""
 
-DEFAULT_URUN_STT_MODEL = "nemotron-3.5-asr:fp16"
-"""Default STT model id (the shared nemotron ASR card)."""
+DEFAULT_URUN_STT_MODEL = "parakeet-tdt-0.6b-v3:bf16"
+"""Default STT model id (Parakeet TDT 0.6B v3)."""
 
 _PENDING_AUDIO_MAX_BYTES = 60 * 24_000 * 2
 """Held-back audio cap while the session is not configured, in bytes.
@@ -131,7 +131,7 @@ class UrunSTTService(OpenAIRealtimeSTTService):
     - A loud construction-time error when no uRun API key is available,
       rather than failing on the first request.
     - Defaults matching uRun's hosted STT: model
-      ``nemotron-3.5-asr:fp16`` and English.
+      ``parakeet-tdt-0.6b-v3:bf16`` and English.
     - Server-side turn detection off. uRun does not offer server-side VAD
       on this session yet, so ``turn_detection`` must stay ``False`` (any
       other value raises at construction) and the pipeline's local VAD

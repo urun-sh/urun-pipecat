@@ -26,18 +26,17 @@ from pipecat.utils.types import assert_given
 
 from urun_pipecat.llm import URUN_API_BASE_URL
 
-DEFAULT_URUN_TTS_MODEL = "qwen3-tts-customvoice:bf16"
-"""Default TTS model id (the qwen3 CustomVoice card)."""
+DEFAULT_URUN_TTS_MODEL = "qwen3-tts-1.7b-base:bf16"
+"""Default TTS model id (Qwen3-TTS 1.7B base, whose voice is fixed at deploy time)."""
 
-DEFAULT_URUN_TTS_VOICE = "Ryan"
-"""Default voice.
+DEFAULT_URUN_TTS_VOICE: str | None = None
+"""Default voice: none, so the request omits the ``voice`` field.
 
-uRun validates voices server-side against the model's published ``voices``
-list (``GET /v1/models``) and answers a ``400`` naming the accepted set, so
-this default is a convenience only — any voice string is accepted here and
-checked by the server, the one canonical validation path. Models whose voice
-is fixed at deploy time refuse a per-request voice; set ``voice=None`` for
-them and the request omits the field.
+The default model's voice is fixed at deploy time and it refuses a
+per-request voice. For a model that takes one, pass any voice string: uRun
+validates voices server-side against the model's published ``voices`` list
+(``GET /v1/models``) and answers a ``400`` naming the accepted set, the one
+canonical validation path.
 """
 
 URUN_TTS_SAMPLE_RATE = 24000
@@ -55,7 +54,8 @@ class UrunTTSService(OpenAITTSService):
     - A loud construction-time error when no uRun API key is available,
       rather than failing on the first request.
     - Defaults matching uRun's hosted TTS: model
-      ``qwen3-tts-customvoice:bf16``, voice ``Ryan``, 24 kHz sample rate.
+      ``qwen3-tts-1.7b-base:bf16``, no voice (its voice is fixed at deploy
+      time), 24 kHz sample rate.
     - Any voice string. uRun validates voices server-side against the
       model's published list and answers a ``400`` naming the accepted set,
       so this service does not copy the list client-side.

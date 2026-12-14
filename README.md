@@ -54,7 +54,7 @@ An LLM service, streaming speech-to-text, speech synthesis, a combined speech-to
 - **Reasoning as thought frames** — reasoning-capable uRun models stream reasoning on the delta's `reasoning_content` field (never inside `content`). The service maps it to `LLMThoughtStartFrame` / `LLMThoughtTextFrame` / `LLMThoughtEndFrame`, so reasoning is available to observers and logging without being sent to TTS.
 - **Loud authentication** — a uRun API key is required at construction (argument or `URUN_API_KEY`); a missing key fails immediately, not on the first request.
 
-`UrunTTSService` is a thin wrapper over Pipecat's `OpenAITTSService` for uRun's `/v1/audio/speech` lane (24 kHz mono PCM16): the same defaults (endpoint, API-key handling, `qwen3-tts-customvoice:bf16`, voice "Ryan", 24 kHz) and any voice string — uRun validates voices server-side against the model's published list and answers a `400` naming the accepted set. A model whose voice is fixed at deploy time refuses any per-request voice; pass `voice=None` in its settings and the request omits the field.
+`UrunTTSService` is a thin wrapper over Pipecat's `OpenAITTSService` for uRun's `/v1/audio/speech` lane (24 kHz mono PCM16): the same defaults (endpoint, API-key handling, `qwen3-tts-1.7b-base:bf16`, 24 kHz) and any voice string — uRun validates voices server-side against the model's published list and answers a `400` naming the accepted set. The default model's voice is fixed at deploy time and it refuses any per-request voice, so the default voice is `None` and the request omits the field; set a voice only for a model that takes one.
 
 ```python
 from urun_pipecat import UrunTTSService
@@ -62,7 +62,7 @@ from urun_pipecat import UrunTTSService
 tts = UrunTTSService()  # uses URUN_API_KEY from the environment
 ```
 
-`UrunSTTService` extends Pipecat's `OpenAIRealtimeSTTService` for uRun's realtime transcription session (`wss://inference.urun.sh/v1/realtime`): streaming interim and final transcript frames, the same loud API-key handling, and the default model `nemotron-3.5-asr:fp16`. uRun binds the session to its model at WebSocket upgrade time, so the service appends `&model=...` to the session URL at connect time and strips the model from the session configuration it sends afterwards. The session offers no server-side turn detection, so the pipeline's local VAD (e.g. Silero) drives the audio-buffer commits — finals arrive at utterance boundaries rather than continuously, and interim text between boundaries is not durable.
+`UrunSTTService` extends Pipecat's `OpenAIRealtimeSTTService` for uRun's realtime transcription session (`wss://inference.urun.sh/v1/realtime`): streaming interim and final transcript frames, the same loud API-key handling, and the default model `parakeet-tdt-0.6b-v3:bf16`. uRun binds the session to its model at WebSocket upgrade time, so the service appends `&model=...` to the session URL at connect time and strips the model from the session configuration it sends afterwards. The session offers no server-side turn detection, so the pipeline's local VAD (e.g. Silero) drives the audio-buffer commits — finals arrive at utterance boundaries rather than continuously, and interim text between boundaries is not durable.
 
 The service also exposes `consumed_audio_seconds`: the audio it has actually handed to the endpoint, counting sends that completed. A feeder can subtract it from what it pushed to know how much of its audio is still queued and bound that backlog.
 
@@ -262,9 +262,9 @@ python -m urun_pipecat.examples.colocated
 The foundational and recorded examples build the same voice pipeline:
 Silero VAD and the three uRun services — the LLM (`UrunLLMService`),
 streaming STT (`UrunSTTService` over uRun's realtime transcription
-session, `nemotron-3.5-asr:fp16`; the pipeline's local VAD drives the
-commits), and TTS (`UrunTTSService`: `qwen3-tts-customvoice:bf16`, voice
-"Ryan", 24 kHz). The colocated example builds the same graph with the
+session, `parakeet-tdt-0.6b-v3:bf16`; the pipeline's local VAD drives the
+commits), and TTS (`UrunTTSService`: `qwen3-tts-1.7b-base:bf16`, its
+deploy-time voice, 24 kHz). The colocated example builds the same graph with the
 colocatable trio pinned (Parakeet TDT 0.6B v3 → Qwen3.8-27B → Qwen3-TTS)
 and wraps it with `UrunColocated` — see the colocation section above.
 

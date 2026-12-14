@@ -192,7 +192,7 @@ class TestStartRateWarning:
 
 
 class TestSynthesis:
-    async def test_urun_voice_reaches_server_and_yields_audio(self, urun_tts_server):
+    async def test_defaults_reach_server_and_yield_audio(self, urun_tts_server):
         service = UrunTTSService(
             api_key="urun_sk_x",
             base_url=await urun_tts_server.speech_url(),
@@ -200,11 +200,12 @@ class TestSynthesis:
 
         down, _ = await _run_tts(service)
 
-        # The request reached the server with the uRun default voice and
-        # model — no client-side allowlist rejected "Ryan" first.
+        # The request reached the server with the uRun default model and no
+        # voice field: the default model's voice is fixed at deploy time.
         assert len(REQUEST_BODIES) == 1
         body = REQUEST_BODIES[0]
-        assert body["voice"] == DEFAULT_URUN_TTS_VOICE
+        assert DEFAULT_URUN_TTS_VOICE is None
+        assert "voice" not in body
         assert body["model"] == DEFAULT_URUN_TTS_MODEL
         assert body["input"] == "Hello there."
         assert body["response_format"] == "pcm"

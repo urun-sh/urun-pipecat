@@ -14,6 +14,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   any per-request voice, and before this change `voice=None` failed
   client-side with "voice must be specified".
 
+### Changed
+
+- Defaults now name models the hosted endpoint serves:
+  `DEFAULT_URUN_STT_MODEL` is `parakeet-tdt-0.6b-v3:bf16` (was
+  `nemotron-3.5-asr:fp16`), `DEFAULT_URUN_TTS_MODEL` is
+  `qwen3-tts-1.7b-base:bf16` (was `qwen3-tts-customvoice:bf16`), and
+  `DEFAULT_URUN_TTS_VOICE` is `None` (was `"Ryan"`), because the new
+  default TTS model's voice is fixed at deploy time. To keep the old
+  behaviour, pass the old model ids and voice explicitly.
+
 ## [0.1.2] — 2026-12-03
 
 ### Fixed

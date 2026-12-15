@@ -6,6 +6,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- The README covers only `UrunRealtimeVoiceService` on the `voice-agent`
+  session: install, API key, one example with instructions and a tool,
+  the shipped mic demo, limits observed against the production endpoint,
+  and compatibility. `UrunLLMService`, `UrunTTSService` and
+  `UrunSTTService` are no longer documented there; their code is unchanged.
+
 ### Fixed
 
 - `UrunRealtimeVoiceService` works in the standard Pipecat pipeline shape

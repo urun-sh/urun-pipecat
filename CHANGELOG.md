@@ -6,6 +6,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.1.4] — 2026-12-16
+
+0.1.3 was tagged but never reached PyPI, so 0.1.4 is the first published release with the 0.1.3 changes below.
+
+### Changed
+
+- The build backend is pinned to `hatchling==1.27.0`, which writes Metadata-Version 2.4. Newer hatchling releases write 2.5, which the release workflow's PyPI publish step rejects.
+
 ## [0.1.3] — 2026-12-15
 
 ### Changed

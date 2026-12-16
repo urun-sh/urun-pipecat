@@ -1,10 +1,13 @@
+# The backend is pinned so every build resolves the same hatchling: metadata
+# output changes between releases. 1.27.0 writes Metadata-Version 2.4; newer
+# releases write 2.5, which the release workflow's PyPI publish step rejects.
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.27.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "urun-pipecat"
-version = "0.1.3"
+version = "0.1.4"
 description = "uRun LLM, speech-to-text, and speech-synthesis services for Pipecat — OpenAI-compatible chat completions with reasoning streamed as thought frames, realtime transcription, and speech synthesis on the /v1/audio/speech lane"
 readme = "README.md"
 license = { file = "LICENSE" }

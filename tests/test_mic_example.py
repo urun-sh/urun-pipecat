@@ -357,6 +357,15 @@ class TestSessionCaptions:
         )
         return terminal, sink
 
+    async def test_restaurant_advertises_cart_tools_with_captions(self, pipecat_mic, voice_server):
+        from urun_pipecat.examples.restaurant import restaurant_pipeline
+
+        await self._run(pipecat_mic, voice_server, pipeline_factory=restaurant_pipeline)
+        session = voice_server.session_updates[0]["session"]
+        assert session["audio"]["input"]["transcription"] == {}
+        assert {tool["name"] for tool in session["tools"]} == {"update_cart", "get_cart"}
+        assert "update_cart" in session["instructions"]
+
     async def test_the_session_update_configures_input_transcription(
         self, pipecat_mic, voice_server
     ):

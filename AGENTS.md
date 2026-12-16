@@ -40,10 +40,11 @@ External contributors should start with [CONTRIBUTING.md](CONTRIBUTING.md).
   PYTHONPATH=src:. .venv/bin/python -m pytest tests/ -v
   ```
 
-- The tests run offline against local fakes of uRun's lanes: no network, no
-  API key, CPU only. Live examples send audio to the configured endpoint and
-  can incur charges; run them only when explicitly requested, with
-  credentials from the environment. Never commit credentials or recordings.
+- The tests run offline against local fakes of the uRun endpoints: no
+  network, no API key, CPU only. Live examples send audio to the configured
+  endpoint and can incur charges; run them only when explicitly requested,
+  with credentials from the environment. Never commit credentials or
+  recordings.
 - CI runs the suite on Python 3.11–3.13 with the pipecat-ai range resolved
   from `pyproject.toml`, plus a floor job that pins `pipecat-ai==1.11.0`
   (the minimum supported version); keep compatibility with the floor.
@@ -51,17 +52,11 @@ External contributors should start with [CONTRIBUTING.md](CONTRIBUTING.md).
   workflow, so test the built wheel outside the checkout if you touch
   packaging.
 
-## Release
+## Releases
 
-- Releases are tag-driven, mirroring `urun-sense`: bump `version` in
-  `pyproject.toml`, add a `CHANGELOG.md` entry, then tag and push
-  `v<version>`. The tag's version must match `pyproject.toml` exactly.
-- The `v*` workflow builds with `uv build`, checks the distributions, and
-  publishes to PyPI via trusted publishing, then verifies the published
-  bytes from a clean consumer. Its release jobs are gated to the repository
-  named in the workflow — `urun-sh/urun-pipecat` — so a tag publishes only
-  when pushed there; a tag in any other repository does nothing. Creating
-  or pushing a release tag is a publishing action — never do it as part of
-  an ordinary change.
+- Releases are tag-driven: a maintainer bumps `version` in `pyproject.toml`,
+  adds a `CHANGELOG.md` entry, then tags `v<version>`; the tag must match
+  `pyproject.toml` exactly. Creating or pushing a release tag publishes to
+  PyPI — never do it as part of an ordinary change.
 - Maintainer commits are signed; pull requests are squash-merged onto `main`
   after review and green CI.

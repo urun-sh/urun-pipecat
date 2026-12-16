@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Release gate for a v* tag (frozen tag.yml lane), ported from the retired
-# release.yaml jobs version + python-gate: the tag must match pyproject.toml and
-# be canonical PEP 440; the built wheel must install and import in a clean
-# consumer. Leaves dist/ for the frozen publish job (PyPI, trusted publishing).
+# Release gate for a v* tag: the tag must match pyproject.toml and be
+# canonical PEP 440, and the built wheel must install and import in a clean
+# consumer. Leaves dist/ for the publish job in .github/workflows/release.yaml
+# (PyPI, trusted publishing).
 set -euo pipefail
 GITHUB_OUTPUT="$(mktemp)"
-# --- version (was job `version`)
+# --- version
 case "$GITHUB_REF" in
   refs/tags/v*) version="${GITHUB_REF#refs/tags/v}" ;;
   *)
@@ -18,9 +18,8 @@ if [ "$version" != "$py" ]; then
   echo "::error::tag v${version} does not match pyproject.toml version (${py}); fix the version and re-tag."
   exit 1
 fi
-# pipecat-urun ships one package from the repo root, so the wheel
-# embeds the root LICENSE and there is no per-package copy to diff
-# (sense-sdk checks its python/ and typescript/ copies here).
+# urun-pipecat ships one package from the repo root, so the wheel
+# embeds the root LICENSE.
 test -f LICENSE
 # The tag decides the release class, so it must be a canonical
 # PEP 440 string: rc/dev segments make a prerelease (never

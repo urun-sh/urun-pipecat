@@ -10,14 +10,14 @@ name = "urun-pipecat"
 version = "0.1.4"
 description = "uRun LLM, speech-to-text, and speech-synthesis services for Pipecat — OpenAI-compatible chat completions with reasoning streamed as thought frames, realtime transcription, and speech synthesis on the /v1/audio/speech lane"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "BSD-2-Clause"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [{ name = "Urun Platform, Inc" }]
 keywords = ["pipecat", "urun", "llm", "voice", "ai"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: BSD License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
@@ -40,6 +40,8 @@ dependencies = [
 Homepage = "https://urun.sh"
 Documentation = "https://docs.urun.sh"
 Repository = "https://github.com/urun-sh/urun-pipecat"
+Issues = "https://github.com/urun-sh/urun-pipecat/issues"
+Changelog = "https://github.com/urun-sh/urun-pipecat/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = [

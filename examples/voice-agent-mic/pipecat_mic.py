@@ -360,6 +360,7 @@ def build_pipeline(
     user_captions: bool = True,
     user_previews: bool = True,
     on_session_event=None,
+    pipeline_factory=None,
 ) -> Pipeline:
     """The voice-agent pipeline: mic capture, the service, speaker playback.
 
@@ -374,14 +375,16 @@ def build_pipeline(
     receives the voice session's queued/ready/failed status.
     """
     transport = MicSpeakerTransport(mic, speaker)
-    service = UrunRealtimeVoiceService(
-        model="voice-agent",
+    options = dict(
         api_key=api_key,
         base_url=base_url or URUN_REALTIME_URL,
         session_events=on_session_event,
         settings=_voice_settings(user_captions),
         transcript_preview=user_captions and user_previews,
     )
+    if pipeline_factory is not None:
+        return pipeline_factory(transport, **options)
+    service = UrunRealtimeVoiceService(model="voice-agent", **options)
     return Pipeline([transport.input(), service, transport.output()])
 
 
@@ -395,6 +398,7 @@ async def run_session(
     user_captions: bool = True,
     user_previews: bool = True,
     session_seconds: float = SESSION_SECONDS,
+    pipeline_factory=None,
 ):
     """Run one bounded session over the built pipeline until it ends.
 
@@ -416,6 +420,7 @@ async def run_session(
             user_captions=user_captions,
             user_previews=user_previews,
             on_session_event=terminal.on_session_event,
+            pipeline_factory=pipeline_factory,
         ),
         params=PipelineParams(
             audio_in_sample_rate=SAMPLE_RATE, audio_out_sample_rate=SAMPLE_RATE
@@ -446,7 +451,7 @@ async def run_session(
             terminal.on_session_ended("ended")
 
 
-def main():
+def main(*, pipeline_factory=None, session_seconds: int = SESSION_SECONDS):
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", help="Skip picker with a PipeWire node name or portable device")
     parser.add_argument("--check-mic", action="store_true", help="Test capture without inference")
@@ -504,7 +509,7 @@ def main():
             # speaker module imports its PortAudio support lazily, so the
             # keyless check above runs without it.
             speaker = SpeakerOutput()
-            terminal = VoiceTerminal()
+            terminal = VoiceTerminal(session_seconds=session_seconds)
             # Captions are the voice session's own input transcription;
             # --no-captions runs the session without the transcription
             # config — no second session to construct or dial. The preview
@@ -513,6 +518,8 @@ def main():
                 mic,
                 speaker,
                 terminal=terminal,
+                session_seconds=session_seconds,
+                pipeline_factory=pipeline_factory,
                 user_captions=not args.no_captions,
                 user_previews=not args.no_preview,
             )

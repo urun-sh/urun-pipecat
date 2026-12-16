@@ -1,33 +1,92 @@
-# FROZEN ENTRY POINT: byte-identical in every urun-sh repo. Bots never edit
-# this file (urun-sandbox has no Workflows: write and never will). Per-repo
-# logic lives in pipeline/deploy.yml (bot-editable) and in
-# urun-sh/dagger-pipeline@v1. Design: factory docs/delivery/DELIVERY-FLOW.md.
-# Required check: `pipeline / gate`.
+# Pull request and main-branch checks. Self-contained and secret-free, so a
+# pull request from a fork runs exactly what a maintainer's branch runs.
 name: pr
 
 on:
   pull_request:
   merge_group:
   push:
-    branches: [main, dev]
+    branches: [main]
 
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
-  statuses: write
-  checks: write
-  packages: read
-  id-token: write
-  actions: read
 
 concurrency:
   group: pr-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  pipeline:
-    name: pipeline
-    if: github.event_name != 'push' || github.ref_name == github.event.repository.default_branch
-    uses: urun-sh/dagger-pipeline/.github/workflows/reusable-pipeline.yml@v1
-    secrets: inherit # pragma: allowlist secret
+  test:
+    name: test (${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@e92bafb6253dcd438e0484186d7669ea7a8ca1cc # v6.4.3
+      - run: |
+          uv venv --clear .venv
+          uv pip install --python .venv/bin/python -e ".[dev,example]"
+          .venv/bin/ruff check src tests
+          PYTHONPATH=src:. .venv/bin/python -m pytest tests/ -v
+
+  # The package pins pipecat-ai>=1.11,<2; the floor of that range is a
+  # supported version, so CI proves the floor itself.
+  floor:
+    name: floor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      UV_PYTHON: "3.11"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@e92bafb6253dcd438e0484186d7669ea7a8ca1cc # v6.4.3
+      - run: |
+          uv venv --clear .venv
+          uv pip install --python .venv/bin/python -e ".[dev,example]"
+          uv pip install --python .venv/bin/python "pipecat-ai[openai]==1.11.0"
+          .venv/bin/ruff check src tests
+          PYTHONPATH=src:. .venv/bin/python -m pytest tests/ -v
+
+  # A secret deleted from the tree still ships in Git: scan the tree and the
+  # full history of every ref.
+  secrets:
+    name: secrets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: "1.24"
+          cache: false
+      - run: |
+          go install github.com/zricethezav/gitleaks/v8@v8.24.3
+          "$(go env GOPATH)/bin/gitleaks" dir --redact .
+          "$(go env GOPATH)/bin/gitleaks" git --redact --log-opts="--full-history --all -m" .
+
+  # The one required check (branch ruleset: `pipeline / gate`).
+  gate:
+    name: pipeline / gate
+    needs: [test, floor, secrets]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "needs: $RESULTS"
+          for r in $RESULTS; do [ "$r" = success ] || exit 1; done

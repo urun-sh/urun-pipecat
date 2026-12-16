@@ -1,99 +1,65 @@
-# FROZEN ENTRY POINT: byte-identical in every urun-sh repo. See pr.yml.
-# A release tag promotes what main already built to prod, every region in one
-# step, or publishes the artifact the tag names.
-name: tag
+# A v<version> tag builds and checks the release (ci/release-gate.sh), creates
+# the GitHub release, then publishes to PyPI through trusted publishing. PyPI's
+# trusted publisher names this file and the `pypi` environment.
+name: release
 
 on:
   push:
-    tags:
-      - "v*.*.*"
-      - "*-v*.*.*"
+    tags: ["v*.*.*"]
 
 permissions: {}
 
 concurrency:
-  group: tag-${{ github.ref }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  pipeline:
-    name: pipeline
-    uses: urun-sh/dagger-pipeline/.github/workflows/reusable-tag.yml@v1
-    secrets: inherit # pragma: allowlist secret
+  gate:
+    name: release gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
-      contents: write
-      pull-requests: write
-      issues: write
-      statuses: write
-      packages: write
-      id-token: write
-      actions: read
+      contents: write # gh release create
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@e92bafb6253dcd438e0484186d7669ea7a8ca1cc # v6.4.3
+      - run: ci/release-gate.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
 
-  # PyPI and npm trusted publishing bind the workflow FILE that uploads, and
-  # PyPI matches it against job_workflow_ref (pypi/warehouse#20083): an upload
-  # inside the reusable workflow would be dagger-pipeline's file, not this
-  # repo's. So the upload runs here, from tag.yml, on the dist/ the pipeline
-  # built. Trusted publishers name workflow `tag.yml` + the environment below.
   publish:
     name: publish
-    needs: pipeline
-    if: needs.pipeline.outputs.publish != ''
+    needs: gate
     runs-on: ubuntu-24.04
-    environment: ${{ needs.pipeline.outputs.publish_env }}
+    timeout-minutes: 20
+    environment: pypi
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: dist-*
+          name: dist
           path: dist
-          merge-multiple: true
-      # twine refuses any file that is not a wheel or sdist, so a pypi+npm
-      # release hands PyPI only its own distributions.
-      - if: contains(needs.pipeline.outputs.publish, 'pypi')
-        run: mkdir -p pypi-dist && find dist -maxdepth 1 \( -name '*.whl' -o -name '*.tar.gz' \) -exec cp {} pypi-dist/ \;
-      - if: contains(needs.pipeline.outputs.publish, 'pypi')
-        uses: pypa/gh-action-pypi-publish@76f52bc884231f62b9a034ebfe128415bbaabdfc # v1.12.4
+      - uses: pypa/gh-action-pypi-publish@76f52bc884231f62b9a034ebfe128415bbaabdfc # v1.12.4
         with:
-          packages-dir: pypi-dist/
+          packages-dir: dist/
           skip-existing: true
-      - if: contains(needs.pipeline.outputs.publish, 'npm')
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: "24"
-          registry-url: https://registry.npmjs.org
-      # Retry-safe: a version npm already serves is skipped when it is these
-      # exact bytes (shasum match) and fails loudly when it is not.
-      - if: contains(needs.pipeline.outputs.publish, 'npm')
+      # Self-check: PyPI actually serves what was uploaded.
+      - name: verify PyPI serves the release
         run: |
-          set -euo pipefail
-          for t in dist/*.tgz; do
-            pkg="$(tar -xOzf "$t" package/package.json | jq -r '.name + "@" + .version')"
-            served="$(npm view "$pkg" dist.shasum 2>/dev/null || true)"
-            if [ -z "$served" ]; then npm publish "$t" --access public
-            elif [ "$served" = "$(sha1sum "$t" | cut -d' ' -f1)" ]; then echo "$pkg already published with these bytes"
-            else echo "::error::$pkg is already on npm with different bytes; cut a new version"; exit 1; fi
-          done
-      # Self-check: the registries actually serve what was uploaded.
-      - name: verify the registries serve the release
-        run: |
-          set -euo pipefail
           for f in dist/*.whl dist/*.tar.gz; do
-            [ -e "$f" ] || continue
-            b="$(basename "$f")"; name="${b%%-*}"
+            b="$(basename "$f")"
             for i in $(seq 1 40); do
-              curl -fsS -H 'Cache-Control: no-cache' "https://pypi.org/simple/${name//_/-}/" | grep -F "$b" >/dev/null && { echo "pypi serves $b"; break; }
+              curl -fsS -H 'Cache-Control: no-cache' "https://pypi.org/simple/urun-pipecat/" | grep -F "$b" >/dev/null && { echo "pypi serves $b"; break; }
               [ "$i" = 40 ] && { echo "::error::pypi never listed $b"; exit 1; }
               sleep 15
-            done
-          done
-          for t in dist/*.tgz; do
-            [ -e "$t" ] || continue
-            pkg="$(tar -xOzf "$t" package/package.json | jq -r '.name + "@" + .version')"
-            for i in $(seq 1 20); do
-              npm view "$pkg" version >/dev/null 2>&1 && { echo "npm serves $pkg"; break; }
-              [ "$i" = 20 ] && { echo "::error::npm never served $pkg"; exit 1; }
-              sleep 30
             done
           done

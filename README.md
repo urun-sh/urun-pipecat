@@ -108,6 +108,8 @@ line; the agent's reply appears as text while it plays.
 - `pipecat-ai[openai]>=1.11,<2`. CI tests the oldest supported version,
   1.11.0, and the newest release the range resolves to.
 
-BSD 2-Clause; see [LICENSE](LICENSE). Changes are listed in
-[CHANGELOG.md](CHANGELOG.md); to report a vulnerability, see
-[SECURITY.md](SECURITY.md).
+BSD 2-Clause; see [LICENSE](https://github.com/urun-sh/urun-pipecat/blob/main/LICENSE).
+Changes are listed in
+[CHANGELOG.md](https://github.com/urun-sh/urun-pipecat/blob/main/CHANGELOG.md);
+to report a vulnerability, see
+[SECURITY.md](https://github.com/urun-sh/urun-pipecat/blob/main/SECURITY.md).

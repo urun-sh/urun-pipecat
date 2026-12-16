@@ -355,6 +355,16 @@ class _ServerEventAdapter:
             return None
         kind = raw.get("type")
         rewritten = None
+        if kind == "response.output_text.delta":
+            # The endpoint streams every transcript chunk on two lanes with
+            # identical text: the audio transcript lane, which the parent
+            # handles for audio replies, and the text lane, which the parent
+            # handles for text-only modality. Both handlers append to the
+            # conversation context, so passing both doubles every assistant
+            # message's text — observed on pipecat-ai 1.11.0 and 1.18.0. The
+            # voice agent always answers with audio, so the transcript lane
+            # is the authoritative one and the text lane is dropped.
+            return None
         if kind == "response.audio.delta":
             # The legacy alias for output audio; the current event's name.
             raw["type"] = "response.output_audio.delta"

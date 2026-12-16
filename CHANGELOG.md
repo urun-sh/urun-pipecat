@@ -16,6 +16,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Package metadata declares the license as the SPDX expression
   `BSD-2-Clause` and links the issue tracker and changelog.
 
+### Fixed
+
+- An assistant reply's text no longer appears twice in the conversation
+  context. The endpoint streams every transcript chunk on two lanes with
+  identical text, and the text lane is now dropped, so each reply is recorded
+  once on pipecat-ai 1.11.0 through 1.18.0.
+- The README's Limits no longer claim that tools set on the `LLMContext` are
+  not sent to the session: they are sent after the first context frame and
+  replace the tools set in `Settings`.
+
 ## [0.1.4] — 2026-12-16
 
 0.1.3 was tagged but never reached PyPI, so 0.1.4 is the first published release with the 0.1.3 changes below.

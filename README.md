@@ -115,8 +115,12 @@ order or collects payment. Press Ctrl+C to exit.
 - Only the `voice-agent` model is available: one endpoint does turn
   detection, speech recognition, the reply and the voice. You can't pick
   separate speech-to-text, LLM or text-to-speech models.
-- Tools set on the `LLMContext` are not sent to the session. Pass them in
-  `Settings(session_properties=...)` as in the example.
+- Tools set in `Settings(session_properties=...)` are sent when the session
+  starts, so they're available from the first turn. Tools set on the
+  `LLMContext` are also sent — in the session update that follows the first
+  context frame — and they replace the tools set in `Settings` rather than
+  adding to them. Pass a tool in `Settings` when it must be callable at any
+  time, including the first turn.
 - The endpoint ends the user's turn after 500 ms of silence.
 - When the user cuts a reply short, its transcript still holds the whole
   reply the model wrote, including the words that were never played.

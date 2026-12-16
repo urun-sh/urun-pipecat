@@ -26,6 +26,7 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     InterimTranscriptionFrame,
     LLMFullResponseEndFrame,
+    LLMTextFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     TranscriptionFrame,
@@ -432,6 +433,22 @@ class FakeUrunVoiceServer:
                         {
                             "type": "response.output_audio_transcript.delta",
                             "event_id": f"srv_transcript_delta_{index}",
+                            "response_id": response_id,
+                            "item_id": item_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "delta": delta,
+                        }
+                    )
+                )
+                # The endpoint streams the same text on a second lane, the
+                # one OpenAI's text-only modality uses; production traces
+                # show both arriving for every audio reply.
+                await websocket.send(
+                    json.dumps(
+                        {
+                            "type": "response.output_text.delta",
+                            "event_id": f"srv_text_delta_{index}",
                             "response_id": response_id,
                             "item_id": item_id,
                             "output_index": 0,
@@ -1254,6 +1271,27 @@ class TestWire:
         )
         text_frames = [f for f in down if isinstance(f, TTSTextFrame)]
         assert "".join(f.text for f in text_frames) == TURN_TEXT
+
+    async def test_parallel_text_lane_is_dropped(self, voice_server):
+        # The endpoint streams every transcript chunk twice: the audio
+        # transcript lane and the text lane, with identical text. The parent
+        # appends both lanes' frames to the conversation context, so the
+        # text lane must be dropped or every assistant message's text
+        # doubles. What survives is the transcript lane alone: its text
+        # frames never append to the context themselves (the aggregator
+        # appends the spoken text once through its TTS frames).
+        down, _ = await _run_voice_test(
+            voice_server,
+            frames_to_send=[
+                InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+        text_frames = [f for f in down if isinstance(f, LLMTextFrame)]
+        assert "".join(f.text for f in text_frames) == TURN_TEXT
+        assert all(not f.append_to_context for f in text_frames)
+        tts_frames = [f for f in down if isinstance(f, TTSTextFrame)]
+        assert "".join(f.text for f in tts_frames) == TURN_TEXT
 
     async def test_empty_done_leaves_no_text_frames(self, voice_server):
         # A done with nothing in it means no transcript was produced: the

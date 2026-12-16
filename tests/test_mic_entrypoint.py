@@ -20,7 +20,6 @@ method the class does not have fails here instead of in a user's terminal.
 import importlib.util
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from pipecat.processors.frame_processor import FrameProcessor
@@ -74,7 +73,6 @@ def test_main_reaches_run_session_with_the_speaker_transport(pipecat_mic, monkey
     monkeypatch.setattr(sys, "argv", ["pipecat_mic.py"])
     monkeypatch.setattr(pipecat_mic, "MicStream", _FakeMic)
     monkeypatch.setattr(pipecat_mic, "run_session", fake_run_session)
-    monkeypatch.setattr(pipecat_mic, "VoiceTerminal", lambda: SimpleNamespace())
     monkeypatch.setattr(pipecat_mic, "select_microphone", lambda: "auto")
 
     pipecat_mic.main()
@@ -85,4 +83,5 @@ def test_main_reaches_run_session_with_the_speaker_transport(pipecat_mic, monkey
         "method of it was the 0.1.1 crash"
     )
     assert isinstance(received["mic"], _FakeMic)
-    assert "terminal" in received["kwargs"]
+    assert isinstance(received["kwargs"]["terminal"], pipecat_mic.VoiceTerminal)
+    assert received["kwargs"]["session_seconds"] == 60

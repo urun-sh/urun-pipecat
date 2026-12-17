@@ -1,7 +1,7 @@
-From d22012d1595b75023b16b1596c4ddd4a2fc08b75 Mon Sep 17 00:00:00 2001
+From e2aa9d971c841d9022f666bece8008fec6ed324d Mon Sep 17 00:00:00 2001
 From: "urun-sandbox[bot]"
  <293665190+urun-sandbox[bot]@users.noreply.github.com>
-Date: Thu, 17 Dec 2026 18:47:00 +0000
+Date: Thu, 17 Dec 2026 23:10:44 +0000
 Subject: [PATCH] Add uRun Voice Agent to the Realtime LLM services
 
 A community-maintained speech-to-speech service page for UrunRealtimeVoiceService, its row in the Realtime LLM table, its navigation entry, and the regenerated llms.txt and llms-full.txt.
@@ -16,7 +16,7 @@ A community-maintained speech-to-speech service page for UrunRealtimeVoiceServic
 
 diff --git a/api-reference/server/services/s2s/urun.mdx b/api-reference/server/services/s2s/urun.mdx
 new file mode 100644
-index 0000000..92bb8b2
+index 00000000..7d9ec69b
 --- /dev/null
 +++ b/api-reference/server/services/s2s/urun.mdx
 @@ -0,0 +1,193 @@
@@ -197,9 +197,9 @@ index 0000000..92bb8b2
 +  after 500 ms of silence, so the pipeline needs no VAD analyzer.
 +- **The user speaks first**: The session starts every response itself, so an
 +  `LLMRunFrame` does not make the bot greet the user.
-+- **Interruptions**: Speaking over the bot stops its reply in about 0.2 s. The
-+  transcript of a cut reply still holds the whole reply, including the words
-+  that were never played.
++- **Interruptions**: Speaking over the bot stops its reply about 0.34 s after
++  the user starts (median). The transcript of a cut reply still holds the whole
++  reply, including the words that were never played.
 +- **Audio format**: The session takes 24 kHz mono audio. The service resamples
 +  input captured at another rate.
 +- **Tools on the context**: Tools set on the `LLMContext` are sent after the
@@ -214,10 +214,10 @@ index 0000000..92bb8b2
 +[changelog](https://github.com/urun-sh/urun-pipecat/blob/main/CHANGELOG.md) for
 +the versions the latest release supports.
 diff --git a/api-reference/server/services/supported-services.mdx b/api-reference/server/services/supported-services.mdx
-index 4f46614..f2f20db 100644
+index c5779ff5..f5dd198a 100644
 --- a/api-reference/server/services/supported-services.mdx
 +++ b/api-reference/server/services/supported-services.mdx
-@@ -204,6 +204,7 @@ Realtime LLMs (speech-to-speech) are multi-modal models that take in audio, vide
+@@ -206,6 +206,7 @@ Realtime LLMs (speech-to-speech) are multi-modal models that take in audio, vide
  | [Sophon-Realtime](/api-reference/server/services/s2s/sophon-realtime)          | `uv add "pipecat-ai[openai]"`         | Community  |
  | [ThunderPhone](/api-reference/server/services/s2s/thunderphone)                | `uv add pipecat-thunderphone`         | Community  |
  | [Ultravox](/api-reference/server/services/s2s/ultravox)                        | `uv add "pipecat-ai[ultravox]"`       | Pipecat    |
@@ -226,10 +226,10 @@ index 4f46614..f2f20db 100644
  
  ## Serializers
 diff --git a/docs.json b/docs.json
-index 9d383ab..c7a68e1 100644
+index 3c83597b..71d694ab 100644
 --- a/docs.json
 +++ b/docs.json
-@@ -627,6 +627,7 @@
+@@ -631,6 +631,7 @@
                        "api-reference/server/services/s2s/sophon-realtime",
                        "api-reference/server/services/s2s/thunderphone",
                        "api-reference/server/services/s2s/ultravox",
@@ -238,10 +238,10 @@ index 9d383ab..c7a68e1 100644
                      ]
                    },
 diff --git a/llms-full.txt b/llms-full.txt
-index 5e06cc5..c4f3307 100644
+index df7c66f5..a4c18d3a 100644
 --- a/llms-full.txt
 +++ b/llms-full.txt
-@@ -41853,6 +41853,7 @@ Realtime LLMs (speech-to-speech) are multi-modal models that take in audio, vide
+@@ -43940,6 +43940,7 @@ Realtime LLMs (speech-to-speech) are multi-modal models that take in audio, vide
  | [Sophon-Realtime](/api-reference/server/services/s2s/sophon-realtime)          | `uv add "pipecat-ai[openai]"`         | Community  |
  | [ThunderPhone](/api-reference/server/services/s2s/thunderphone)                | `uv add pipecat-thunderphone`         | Community  |
  | [Ultravox](/api-reference/server/services/s2s/ultravox)                        | `uv add "pipecat-ai[ultravox]"`       | Pipecat    |
@@ -249,7 +249,7 @@ index 5e06cc5..c4f3307 100644
  | [Zoom AI Voice Agent](/api-reference/server/services/s2s/zoom-ai)              | `uv add "pipecat-ai[zoom-ai]"`        | Pipecat    |
  
  ## Serializers
-@@ -85484,6 +85485,191 @@ await worker.queue_frame(
+@@ -88103,6 +88104,191 @@ await worker.queue_frame(
  - **Async tool support**: Functions registered with `cancel_on_interruption=False` are supported. When an async function is invoked, Ultravox ships a placeholder `client_tool_result` immediately to unfreeze the conversation (since Ultravox's API freezes between tool invocation and result). The actual result is injected as user-side text once the tool completes. Intermediate results (`is_final=False`) are injected as user-side text too.
  - **No user turn frames**: The service emits no `UserStartedSpeakingFrame` or `UserStoppedSpeakingFrame`, so processors that depend on them (RTVI user speech events, `UserIdleController`, user mute strategies) don't activate unless you add a `vad_analyzer` to `LLMUserAggregatorParams`.
  
@@ -421,9 +421,9 @@ index 5e06cc5..c4f3307 100644
 +  after 500 ms of silence, so the pipeline needs no VAD analyzer.
 +- **The user speaks first**: The session starts every response itself, so an
 +  `LLMRunFrame` does not make the bot greet the user.
-+- **Interruptions**: Speaking over the bot stops its reply in about 0.2 s. The
-+  transcript of a cut reply still holds the whole reply, including the words
-+  that were never played.
++- **Interruptions**: Speaking over the bot stops its reply about 0.34 s after
++  the user starts (median). The transcript of a cut reply still holds the whole
++  reply, including the words that were never played.
 +- **Audio format**: The session takes 24 kHz mono audio. The service resamples
 +  input captured at another rate.
 +- **Tools on the context**: Tools set on the `LLMContext` are sent after the
@@ -442,10 +442,10 @@ index 5e06cc5..c4f3307 100644
  Source: https://docs.pipecat.ai/api-reference/server/services/s2s/zoom-ai.md
  
 diff --git a/llms.txt b/llms.txt
-index 4fba9b9..526e0e4 100644
+index cc460492..d06540c0 100644
 --- a/llms.txt
 +++ b/llms.txt
-@@ -552,6 +552,7 @@ LLM, transports, serializers), pipelines, frames, workers, and utilities.
+@@ -556,6 +556,7 @@ LLM, transports, serializers), pipelines, frames, workers, and utilities.
  - [Sophon-Realtime](https://docs.pipecat.ai/api-reference/server/services/s2s/sophon-realtime.md): Self-hosted, open-weights full-duplex speech-to-speech model, used through the built-in OpenAI Realtime or OpenAI Live service
  - [ThunderPhone](https://docs.pipecat.ai/api-reference/server/services/s2s/thunderphone.md): Speech-to-speech service that runs a ThunderPhone voice agent (speech recognition, LLM, voice, turn-taking, 62 languages and tools) inside a Pipecat pipeline
  - [Ultravox Realtime](https://docs.pipecat.ai/api-reference/server/services/s2s/ultravox.md): UltravoxRealtimeLLMService provides real-time conversational AI with Ultravox Realtime, with agent and one-shot input modes.

@@ -83,7 +83,9 @@ resamples it when the transport captures at another rate.
 
 The instructions and tools in `Settings` are sent to the session; the endpoint
 calls the tool, Pipecat runs `get_weather`, and the agent speaks the result.
-Speaking over the agent stops its reply within about 0.2 s.
+Speaking over the agent stops its reply about 0.34 s after the caller starts
+(median; 0.36 s at the 95th percentile), timed from the caller's first audio
+frame to the last reply sample the pipeline plays.
 
 [`examples/voice-agent-bot.py`](https://github.com/urun-sh/urun-pipecat/blob/main/examples/voice-agent-bot.py)
 is the same pipeline as a single file on Pipecat's development runner. From a

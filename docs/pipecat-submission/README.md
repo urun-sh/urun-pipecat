@@ -7,7 +7,7 @@ It is kept here until it is opened as a pull request on
 [pipecat-ai/docs](https://github.com/pipecat-ai/docs).
 
 `urun-s2s.patch` is one commit against pipecat-ai/docs `main` at
-`60f5375351ddb3b06bbf07fde6d6021747cd4792`. It makes these changes:
+`81414de5c1e2f8d48bf9bbed2c3fbe31b88a154e`. It makes these changes:
 
 - `api-reference/server/services/s2s/urun.mdx`: a new service page for
   `UrunRealtimeVoiceService` with the community-maintained badge, overview,

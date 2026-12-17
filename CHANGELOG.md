@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file. The format
 is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.7] — 2026-12-17
+
+### Fixed
+
+- `UrunRealtimeVoiceService` no longer replays the conversation into a live
+  session when its first context arrives after the endpoint has started
+  serving, as it does in the restaurant example, whose context aggregators
+  never ask for a response up front. The context then only mirrors the
+  endpoint's own conversation. The replay sent it back as one "previously
+  saved conversation" user message plus a second session update. On
+  Pipecat 1.11 it also marked the first tool result as delivered without
+  sending the call's `function_call_output`.
+
 ## [0.1.6] — 2026-12-17
 
 ### Changed

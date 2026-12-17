@@ -164,6 +164,11 @@ class FakeUrunVoiceServer:
         self.owns_turns_reported = True
         self.truncates = 0
         self.closed = False
+        # Every ``conversation.item.create`` the client sent, verbatim, and
+        # the tool calls the fake is waiting on: call id to the audio chunks
+        # of the reply it speaks once the call's output arrives.
+        self.items_created: list[dict] = []
+        self.open_calls: dict[str, list[bytes]] = {}
         # Input transcription, as the client configured it: ``transcription``
         # is None until a session.update arrives, then the
         # ``session.audio.input.transcription`` object it carried verbatim
@@ -340,6 +345,14 @@ class FakeUrunVoiceServer:
                             "item_not_found",
                             f"no assistant message item with id {json.dumps(event.get('item_id'))}",
                             "item_id",
+                        )
+                elif kind == "conversation.item.create":
+                    item = event.get("item") or {}
+                    self.items_created.append(item)
+                    call_id = item.get("call_id")
+                    if item.get("type") == "function_call_output" and call_id in self.open_calls:
+                        await self._emit_tool_reply(
+                            websocket, call_id, self.open_calls.pop(call_id)
                         )
         finally:
             # The handler ends only when the client disconnects or the
@@ -530,6 +543,26 @@ class FakeUrunVoiceServer:
                 }
             )
         )
+        if spec.get("user_item"):
+            # The hosted endpoint adds the user's utterance to its
+            # conversation as an item once the turn is committed.
+            await websocket.send(
+                json.dumps(
+                    {
+                        "type": "conversation.item.added",
+                        "event_id": f"srv_item_added_{item_id}",
+                        "previous_item_id": None,
+                        "item": {
+                            "id": item_id,
+                            "object": "realtime.item",
+                            "type": "message",
+                            "role": "user",
+                            "status": "completed",
+                            "content": [{"type": "input_audio", "transcript": INPUT_TEXT}],
+                        },
+                    }
+                )
+            )
         await self._emit_input_final(websocket, item_id, text=spec.get("input_transcript"))
         await websocket.send(
             json.dumps(
@@ -540,6 +573,9 @@ class FakeUrunVoiceServer:
                 }
             )
         )
+        if spec.get("function_call"):
+            await self._emit_function_call(websocket, response_id, spec)
+            return
         audio_type = "response.audio.delta" if self.legacy_alias else "response.output_audio.delta"
         for index, chunk in enumerate(spec.get("chunks", [])):
             if index and spec.get("chunk_delay"):
@@ -579,6 +615,109 @@ class FakeUrunVoiceServer:
                 {
                     "type": "response.done",
                     "event_id": f"srv_response_done_{item_id}",
+                    "response": {
+                        "id": response_id,
+                        "object": "realtime.response",
+                        "status": "completed",
+                        "status_details": None,
+                        "output": [],
+                        "usage": {
+                            "input_tokens": 12,
+                            "output_tokens": 7,
+                            "total_tokens": 19,
+                            "input_token_details": {},
+                            "output_token_details": {},
+                        },
+                    },
+                }
+            )
+        )
+
+    async def _emit_function_call(self, websocket, response_id: str, spec: dict) -> None:
+        """Answer a turn with a tool call, as the hosted endpoint does.
+
+        ``spec["function_call"]``: ``name``, ``call_id`` and ``arguments``
+        (a JSON string). The response carries only the call: the endpoint
+        adds the call item to its conversation, streams its arguments and
+        ends the response. Its spoken answer comes once the client returns
+        the call's ``function_call_output`` (see :meth:`_emit_tool_reply`):
+        ``spec["after_tool"]`` holds that reply's audio chunks.
+        """
+        call = spec["function_call"]
+        # The hosted endpoint takes a beat after the committed utterance to
+        # produce the call (about 130 ms in a production trace), so the
+        # user's turn has settled in the pipeline by the time it arrives.
+        await asyncio.sleep(0.15)
+        item = {
+            "id": f"{response_id}_call",
+            "object": "realtime.item",
+            "type": "function_call",
+            "status": "in_progress",
+            "name": call["name"],
+            "call_id": call["call_id"],
+            "arguments": "",
+        }
+        self.open_calls[call["call_id"]] = spec.get("after_tool", [])
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "conversation.item.added",
+                    "event_id": f"srv_item_added_{item['id']}",
+                    "previous_item_id": None,
+                    "item": item,
+                }
+            )
+        )
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "response.function_call_arguments.done",
+                    "event_id": f"srv_args_done_{item['id']}",
+                    "response_id": response_id,
+                    "item_id": item["id"],
+                    "output_index": 0,
+                    "call_id": call["call_id"],
+                    "name": call["name"],
+                    "arguments": call["arguments"],
+                }
+            )
+        )
+        await self._send_response_done(websocket, response_id)
+
+    async def _emit_tool_reply(self, websocket, call_id: str, chunks: list[bytes]) -> None:
+        """Continue the turn after a tool result, as an endpoint that owns its turns does."""
+        response_id = f"resp_after_{call_id}"
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "response.created",
+                    "event_id": f"srv_response_created_{response_id}",
+                    "response": {"id": response_id},
+                }
+            )
+        )
+        for index, chunk in enumerate(chunks):
+            await websocket.send(
+                json.dumps(
+                    {
+                        "type": "response.output_audio.delta",
+                        "event_id": f"srv_audio_delta_{response_id}_{index}",
+                        "response_id": response_id,
+                        "item_id": f"{response_id}_msg",
+                        "output_index": 0,
+                        "content_index": 0,
+                        "delta": base64.b64encode(chunk).decode(),
+                    }
+                )
+            )
+        await self._send_response_done(websocket, response_id)
+
+    async def _send_response_done(self, websocket, response_id: str) -> None:
+        await websocket.send(
+            json.dumps(
+                {
+                    "type": "response.done",
+                    "event_id": f"srv_response_done_{response_id}",
                     "response": {
                         "id": response_id,
                         "object": "realtime.response",
@@ -2037,6 +2176,78 @@ class TestServerOwnedTurns:
         down, up = await self._run_standard_pipeline(voice_server)
         assert voice_server.response_creates == 1
         assert voice_server.truncates >= 1
+
+    async def test_a_late_first_context_is_not_replayed_into_the_session(self, voice_server):
+        # The restaurant example's shape: context aggregators, a tool, and no
+        # LLMRunFrame, so the service's first context arrives only after the
+        # endpoint's conversation has begun (after a reply on Pipecat 1.11,
+        # after the first tool result on the current version). That context
+        # mirrors the endpoint's own conversation: it must not be replayed
+        # into the live session as a "previously saved conversation" message
+        # or a second session update, and the tool result must still go back
+        # as the call's output.
+        from pipecat.pipeline.pipeline import Pipeline
+        from pipecat.processors.aggregators.llm_context import LLMContext
+        from pipecat.processors.aggregators.llm_response_universal import (
+            LLMContextAggregatorPair,
+        )
+
+        after_tool = bytes([9, 8, 7, 6]) * 12
+        voice_server.owns_turns = True
+        voice_server.turns = [
+            {"chunks": [TURN_AUDIO], "transcript": TURN_TEXT, "user_item": True},
+            {
+                "function_call": {
+                    "name": "update_cart",
+                    "call_id": "call_1",
+                    "arguments": '{"lemonades": 2}',
+                },
+                "after_tool": [after_tool],
+                "user_item": True,
+            },
+        ]
+        calls = []
+
+        async def update_cart(params):
+            calls.append(params.arguments)
+            await params.result_callback({"lemonades": 2, "total_usd": 6})
+
+        service = UrunRealtimeVoiceService(api_key=voice_server.api_key, base_url=voice_server.url)
+        service.register_function("update_cart", update_cart)
+        user_aggregator, assistant_aggregator = LLMContextAggregatorPair(LLMContext())
+        loud = InputAudioRawFrame(audio=AUDIO_CHUNK, sample_rate=24000, num_channels=1)
+        silent = InputAudioRawFrame(audio=SILENCE_CHUNK, sample_rate=24000, num_channels=1)
+        down, up = await run_test(
+            Pipeline([user_aggregator, service, assistant_aggregator]),
+            frames_to_send=[
+                SleepFrame(sleep=0.3),
+                loud,
+                SleepFrame(sleep=0.3),
+                *[silent] * voice_server.turn_gap,
+                loud,
+                SleepFrame(sleep=0.8),
+            ],
+            pipeline_params=PipelineParams(audio_in_sample_rate=24000),
+            start_timeout=5.0,
+        )
+
+        assert calls == [{"lemonades": 2}]
+        await _wait_until(lambda: voice_server.items_created)
+        outputs = [
+            item for item in voice_server.items_created if item["type"] == "function_call_output"
+        ]
+        assert [(item["call_id"], json.loads(item["output"])) for item in outputs] == [
+            ("call_1", {"lemonades": 2, "total_usd": 6})
+        ]
+        assert [item for item in voice_server.items_created if item["type"] == "message"] == []
+        assert len(voice_server.session_updates) == 1
+        assert voice_server.response_creates == 0
+        # The endpoint's reply to the result played.
+        played = [f.audio for f in down if isinstance(f, TTSAudioRawFrame)]
+        assert played == [TURN_AUDIO, after_tool]
+        assert not any(isinstance(f, ErrorFrame) for f in up), [
+            f.error for f in up if isinstance(f, ErrorFrame)
+        ]
 
 
 class TestClosure:

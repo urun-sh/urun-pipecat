@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "urun-pipecat"
-version = "0.1.6"
+version = "0.1.7"
 description = "uRun LLM, speech-to-text, and speech-synthesis services for Pipecat — OpenAI-compatible chat completions with reasoning streamed as thought frames, realtime transcription, and speech synthesis on the /v1/audio/speech lane"
 readme = "README.md"
 license = "BSD-2-Clause"

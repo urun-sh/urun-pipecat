@@ -659,6 +659,11 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
         # endpoint owns its turns: its response-start frame is withheld, as
         # no response was asked for — the endpoint's reply brings its own.
         self._withholding_response_start = False
+        # Whether the endpoint's conversation already holds turns it produced
+        # itself (a user utterance, a reply, a tool call). Once it does, the
+        # local context is a mirror of that conversation, not history to
+        # replay into it (see :meth:`_handle_context`). Reset per connection.
+        self._server_conversation_started = False
 
     async def _send_user_audio(self, frame: InputAudioRawFrame):
         """Send user audio at the session's 24 kHz mono, converting what differs.
@@ -702,8 +707,10 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
         the event answers with an error the adapter swallows.
         """
         if self._websocket is None:
-            # A new session reports its own turn posture.
+            # A new session reports its own turn posture and starts with an
+            # empty conversation.
             self._server_owns_turns = False
+            self._server_conversation_started = False
         await super()._connect()
         if self._websocket is not None:
             self._websocket = _ServerEventAdapter(
@@ -772,6 +779,49 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
             self._response_create_owed = False
         if hasattr(self, "_results_awaiting_response"):
             self._results_awaiting_response = False
+
+    async def _handle_context(self, context, *args, **kwargs):
+        """Take a context, without replaying the endpoint's own conversation into it.
+
+        The parent treats the first context it sees as history to set the
+        session up with: it sends the context's messages as conversation
+        items (folded into one "previously saved conversation" user
+        message), sends the session update again, and marks every tool
+        result in it as already delivered. That is right for a context that
+        arrives before the session's conversation begins. On an endpoint
+        that owns its turns, a pipeline whose context aggregators never ask
+        for a response up front first pushes a context after the endpoint
+        has already been serving: typically after the first tool call,
+        when the assistant aggregator records its result. By then every
+        message in the context is the endpoint's own conversation mirrored
+        locally. Replaying it would duplicate the conversation inside the
+        live session, and on Pipecat 1.11 the open call's result would be
+        marked delivered and never sent as its ``function_call_output``.
+        So a first context that arrives after the endpoint's conversation
+        has started is taken as an update: no replay, no second session
+        update, and any tool result not yet sent goes out as its call's
+        output. History meant to seed the session must reach the service
+        before the first turn, e.g. with an ``LLMRunFrame`` queued at start.
+        """
+        if self._context is None and self._server_owns_turns and self._server_conversation_started:
+            logger.debug(
+                "the endpoint's conversation already started: the context mirrors it, "
+                "so it is not replayed"
+            )
+            self._llm_needs_conversation_setup = False
+            self._context = context
+        await super()._handle_context(context, *args, **kwargs)
+
+    async def _handle_evt_conversation_item_added(self, evt):
+        """Note that the endpoint's conversation has begun, then handle the item.
+
+        Items the service created itself during setup do not count: only
+        an item the endpoint produced (a user utterance, a reply, a tool
+        call) or a tool result answering one does.
+        """
+        if evt.item.id not in self._messages_added_manually:
+            self._server_conversation_started = True
+        await super()._handle_evt_conversation_item_added(evt)
 
     async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
         """Push a frame, withholding the start of a response nobody asked for."""

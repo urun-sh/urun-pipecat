@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file. The format
 is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `examples/voice-agent-bot.py`: a single-file voice agent on Pipecat's
+  development runner. Talk to it in a browser at <http://localhost:7860>.
+
+### Changed
+
+- README: states that the uRun team develops and maintains the integration,
+  and names the Pipecat versions it is tested with (1.11.0 and 1.18.0).
+
 ## [0.1.7] — 2026-12-17
 
 ### Fixed

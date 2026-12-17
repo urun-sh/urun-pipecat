@@ -2,6 +2,8 @@
 
 `UrunRealtimeVoiceService` puts [uRun](https://urun.sh)'s `voice-agent` session in a [Pipecat](https://pipecat.ai) pipeline: one WebSocket takes the user's speech and returns the agent's spoken reply, in place of separate STT, LLM and TTS services.
 
+This integration is developed and maintained by the uRun team.
+
 ## Quickstart
 
 Python 3.11 or later:
@@ -83,6 +85,19 @@ The instructions and tools in `Settings` are sent to the session; the endpoint
 calls the tool, Pipecat runs `get_weather`, and the agent speaks the result.
 Speaking over the agent stops its reply within about 0.2 s.
 
+[`examples/voice-agent-bot.py`](https://github.com/urun-sh/urun-pipecat/blob/main/examples/voice-agent-bot.py)
+is the same pipeline as a single file on Pipecat's development runner. From a
+checkout of this repository, run it and open <http://localhost:7860> to talk
+to the agent in your browser:
+
+```bash
+pip install urun-pipecat "pipecat-ai[runner,webrtc]"
+export URUN_API_KEY="urun_sk_..."
+python examples/voice-agent-bot.py
+```
+
+Speak first: the agent answers each turn and does not greet you.
+
 ## Limits
 
 - Only the `voice-agent` model is available: one endpoint does turn
@@ -104,8 +119,8 @@ Speaking over the agent stops its reply within about 0.2 s.
 ## Compatibility and license
 
 - Python 3.11, 3.12 and 3.13.
-- `pipecat-ai[openai]>=1.11,<2`. CI tests the oldest supported version,
-  1.11.0, and the newest release the range resolves to.
+- `pipecat-ai[openai]>=1.11,<2`. Tested with Pipecat 1.11.0 (the oldest
+  supported version) and 1.18.0; CI runs both ends of the range.
 
 BSD 2-Clause; see [LICENSE](https://github.com/urun-sh/urun-pipecat/blob/main/LICENSE).
 Changes are listed in

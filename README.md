@@ -2,23 +2,41 @@
 
 `UrunRealtimeVoiceService` puts [uRun](https://urun.sh)'s `voice-agent` session in a [Pipecat](https://pipecat.ai) pipeline: one WebSocket takes the user's speech and returns the agent's spoken reply, in place of separate STT, LLM and TTS services.
 
-## Install
+## Quickstart
 
 Python 3.11 or later:
 
 ```bash
 pip install urun-pipecat
+export URUN_API_KEY="urun_sk_..."   # create a key in https://console.urun.sh/settings/api-keys
+python -m urun_pipecat.examples.mic
 ```
 
-## API key
+Wear headphones. Speak when the status line shows `●  Listening…`; the session ends after 60 s.
 
-Create a key in the [uRun console](https://console.urun.sh/settings/api-keys) and export it:
+On Linux, run `sudo apt install pipewire-bin` first. If capture fails, run `python -m urun_pipecat.examples.mic --check-mic`.
+
+## Take a restaurant order
+
+With the same microphone setup and `URUN_API_KEY`, put on headphones and run:
 
 ```bash
-export URUN_API_KEY="urun_sk_..."
+python -m urun_pipecat.examples.restaurant
 ```
 
-The service reads `URUN_API_KEY` (or its `api_key` argument) and raises at construction when neither is set.
+The restaurant demo runs for up to three minutes and accepts the same microphone
+options as `mic`. Speak first. Wait for each reply before making the next change:
+
+1. “Sam here. For pickup at 7:30 PM, two veggie burgers, one large fries and two lemonades.”
+2. “Swap one burger for a chicken sandwich. No onions on the veggie burger.”
+3. “Make that one lemonade and move pickup to 8 PM. Read back my order.”
+
+The menu is $8 per veggie burger, $10 per chicken sandwich, $4 per large fries
+and $3 per lemonade. The totals are **$26, $28 and $25**, with no tax or fees.
+`update_cart` sets quantities and calculates the total in Python. `get_cart`
+reads the current order. Listen for missed changes and repeat them if needed.
+Each session starts empty. This demo sends audio to uRun but never submits an
+order or collects payment. Press Ctrl+C to exit.
 
 ## Example
 
@@ -64,51 +82,6 @@ resamples it when the transport captures at another rate.
 The instructions and tools in `Settings` are sent to the session; the endpoint
 calls the tool, Pipecat runs `get_weather`, and the agent speaks the result.
 Speaking over the agent stops its reply within about 0.2 s.
-
-## Run the shipped example
-
-The package ships a terminal demo: your microphone in, the agent's voice out
-through your speakers, for 60 seconds. Wear headphones.
-
-On Linux, the demo records and plays through the PipeWire command-line tools
-(`pw-record`, `pw-play`, `pw-dump`). On Ubuntu or Debian:
-
-```bash
-sudo apt install pipewire-bin
-```
-
-On macOS and Windows, `pip install urun-pipecat` already installed the audio
-backend.
-
-```bash
-python -m urun_pipecat.examples.mic --check-mic   # two-second capture check; no API key needed
-python -m urun_pipecat.examples.mic               # a 60-second voice session
-```
-
-Speak when the status line shows `●  Listening…`. Your words appear as a grey
-line; the agent's reply appears as text while it plays.
-
-## Take a restaurant order
-
-With the same microphone setup and `URUN_API_KEY`, put on headphones and run:
-
-```bash
-python -m urun_pipecat.examples.restaurant
-```
-
-The restaurant demo runs for up to three minutes and accepts the same microphone
-options as `mic`. Speak first. Wait for each reply before making the next change:
-
-1. “Sam here. For pickup at 7:30 PM, two veggie burgers, one large fries and two lemonades.”
-2. “Swap one burger for a chicken sandwich. No onions on the veggie burger.”
-3. “Make that one lemonade and move pickup to 8 PM. Read back my order.”
-
-The menu is $8 per veggie burger, $10 per chicken sandwich, $4 per large fries
-and $3 per lemonade. The totals are **$26, $28 and $25**, with no tax or fees.
-`update_cart` sets quantities and calculates the total in Python. `get_cart`
-reads the current order. Listen for missed changes and repeat them if needed.
-Each session starts empty. This demo sends audio to uRun but never submits an
-order or collects payment. Press Ctrl+C to exit.
 
 ## Limits
 

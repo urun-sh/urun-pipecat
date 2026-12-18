@@ -6,8 +6,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- `examples/voice-agent-bot.py`: a single-file voice agent on Pipecat's
+  development runner. Talk to it in a browser at <http://localhost:7860>.
+
 ### Changed
 
+- README: states that the uRun team develops and maintains the integration,
+  and names the Pipecat versions it is tested with (1.11.0 and 1.18.0).
 - README: the barge-in stop time is now the measured value, 0.34 s median
   and 0.36 s at the 95th percentile from the caller's first audio frame to
   the last reply sample played. It replaces the old "about 0.2 s".

@@ -213,11 +213,8 @@ class _ServerEventAdapter:
       response is the only signal that the agent's turn ended, and
       dropping it would wedge the bot's speaking state.
 
-    - uRun's ``urun.admission`` waiting status is dropped (the parent has
-      no model for it) but reported at INFO while the session waits for a
-      seat — the only traffic on the socket until admission — and at
-      WARNING for a terminal verdict, which the server follows by closing
-      the socket.
+    - ``session.queued`` and ``urun.admission`` go to the session callback
+      and logs rather than the parent, which has no model for them.
 
     - The ``urun.transcript_preview`` vendor events (the display-preview
       opt-in's server side) have no model on any supported Pipecat
@@ -241,7 +238,10 @@ class _ServerEventAdapter:
       server-initiated reply), are non-fatal on the wire and are dropped
       here: the parent treats every error event it does not know as fatal
       and would end a healthy session over them. Every other error event
-      passes through and stays fatal.
+      passes through and stays fatal. uRun's error events carry no
+      ``event_id``, which the parent's model requires, so one is filled in;
+      ``queue_timeout`` (the capacity wait expired) is also reported to the
+      session callback as ``failed``.
 
     Everything else passes through untouched.
     """
@@ -377,6 +377,10 @@ class _ServerEventAdapter:
             # event as fatal, and the session must survive a purely optional
             # feature being refused: previews stay off and the transcription
             # deltas flow as before.
+            # uRun's own errors (``queue_timeout``, ``member_lost``) carry no
+            # ``event_id``. The parent's model requires one: without it the
+            # error is dropped below and the session dies with no ErrorFrame.
+            raw.setdefault("event_id", "urun.error")
             error = raw.get("error")
             if (
                 isinstance(error, dict)
@@ -402,6 +406,10 @@ class _ServerEventAdapter:
                 message = error.get("message", "") if isinstance(error, dict) else ""
                 logger.warning(f"the endpoint refused a request (non-fatal): {message}")
                 return None
+            if code == "queue_timeout":
+                reason = error.get("message")
+                logger.warning(f"session admission: failed ({reason})")
+                self._emit_session_event("failed", reason)
         if kind == "response.output_audio_transcript.delta":
             # This item's transcript is streaming; its done event must not
             # synthesize a second copy.
@@ -413,6 +421,18 @@ class _ServerEventAdapter:
         elif kind == "response.done":
             # A new response's items start without streamed deltas.
             self._transcript_delta_items.clear()
+        if kind == "session.queued":
+            details = []
+            position = raw.get("position")
+            waited = raw.get("waited_ms")
+            if type(position) is int and position >= 0:
+                details.append(f"position {position}")
+            if type(waited) is int and waited >= 0:
+                details.append(f"waited {waited // 1000}s")
+            detail = ", ".join(details)
+            logger.info("session admission: queued" + (f" ({detail})" if detail else ""))
+            self._emit_session_event("queued", detail or None)
+            return None
         if kind == "urun.admission":
             # The dial's waiting status, sent while the session waits for a
             # seat — the only traffic on the socket until admission, so a
@@ -583,8 +603,8 @@ class UrunRealtimeVoiceService(OpenAIRealtimeLLMService):
                 frame flow does not carry: ``("queued", reason)`` while the
                 endpoint holds the dial in its admission queue, ``("ready",
                 None)`` once the session is configured and accepts audio,
-                and ``("failed", reason)`` on a terminal admission verdict
-                (the server closes the socket next). Errors during the
+                and ``("failed", reason)`` on a terminal admission verdict or
+                an expired capacity wait (the server closes the socket next). Errors during the
                 session still arrive as ``ErrorFrame`` s; this callback is
                 called synchronously from the service's receive task, so
                 it must not block.

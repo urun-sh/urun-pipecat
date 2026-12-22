@@ -20,6 +20,7 @@ that ride the same voice session's input transcription.
 import asyncio
 import importlib.util
 import io
+import json
 import os
 import struct
 import sys
@@ -38,6 +39,7 @@ from pipecat.workers.runner import WorkerRunner
 
 from test_voice_service import (
     INPUT_TEXT,
+    QUEUE_TIMEOUT_EVENT,
     TEST_KEY,
     TURN_AUDIO,
     TURN_TEXT,
@@ -293,6 +295,40 @@ class TestSessionFlow:
             assert "mic: signal" not in out
             assert "agent: reply" not in out
             assert "limit reached, ending" in out
+        finally:
+            await server.close()
+
+    async def test_an_expired_queue_wait_shows_the_reason_and_ends(self, pipecat_mic, capsys):
+        class ExpiringQueueServer(FakeUrunVoiceServer):
+            """Queues the dial, then expires the wait the way uRun does."""
+
+            async def _session(self, websocket):
+                await websocket.send(json.dumps({"type": "session.queued"}))
+                await asyncio.sleep(0.2)
+                await websocket.send(QUEUE_TIMEOUT_EVENT)
+                await websocket.close(4000, "queue_timeout: high demand")
+
+        server = await ExpiringQueueServer(
+            model=DEFAULT_URUN_VOICE_MODEL, api_key=TEST_KEY
+        ).start()
+        try:
+            mic = _synthetic_mic_class(pipecat_mic)("auto", speak_chunks=0)
+            # Far below the session bound: the failure itself ends the run.
+            out = await asyncio.wait_for(
+                self._run(
+                    pipecat_mic,
+                    mic,
+                    RecordingSink(),
+                    base_url=server.url,
+                    capsys=capsys,
+                    seconds=60,
+                ),
+                timeout=10,
+            )
+            assert "session: queued" in out
+            assert "session admission failed: This model is in high demand" in out
+            assert "session: admission failed, ending" in out
+            assert mic.stopped
         finally:
             await server.close()
 

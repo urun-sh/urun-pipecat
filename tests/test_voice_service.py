@@ -72,6 +72,18 @@ TURN_TEXT = "".join(TURN_TEXT_DELTAS)
 # user speaks, then the completed transcript.
 INPUT_TEXT = "What is two plus three?"
 
+# The endpoint's typed expiry of a queued dial, as it is sent: no ``event_id``.
+QUEUE_TIMEOUT_EVENT = json.dumps(
+    {
+        "type": "error",
+        "error": {
+            "type": "server_error",
+            "code": "queue_timeout",
+            "message": "This model is in high demand, please retry in a few seconds",
+        },
+    }
+)
+
 
 async def _wait_until(predicate, tries: int = 20, delay: float = 0.05) -> None:
     """Give the server's coroutine a beat to record what it received.
@@ -120,7 +132,7 @@ class FakeUrunVoiceServer:
       ``session.updated`` — the endpoint transcribes with the model the
       session was dialed with.
     - An unmodeled event before the turn when ``inject_unknown`` is set —
-      the capacity-admission event a consumer must survive.
+      one a consumer must survive.
     - A typed error event before the turn when ``pending_error`` is set.
     - The connection closes after the turn when ``close_after_turn`` is set,
       like a session the server ended.
@@ -379,8 +391,8 @@ class FakeUrunVoiceServer:
             await self._emit_scripted_turn(websocket, spec)
             return
         if self.inject_unknown:
-            # The capacity-admission event Pipecat has no model for.
-            await websocket.send(json.dumps({"type": "session.queued", "event_id": "srv_queued"}))
+            # An event Pipecat has no model for and the adapter does not handle.
+            await websocket.send(json.dumps({"type": "urun.unmodeled", "event_id": "srv_unknown"}))
         if self.pending_error is not None:
             await websocket.send(json.dumps(self.pending_error))
             self.pending_error = None
@@ -1095,6 +1107,9 @@ class TestAdapter:
     def test_session_events_reach_the_callback(self):
         events: list[tuple[str, str | None]] = []
         adapter = _ServerEventAdapter(None, on_session_event=lambda e, r: events.append((e, r)))
+        assert adapter._adapt(json.dumps({"type": "session.queued"})) is None
+        update = {"type": "session.queued", "position": 2, "waited_ms": 30299}
+        assert adapter._adapt(json.dumps(update)) is None
         assert adapter._adapt(json.dumps({"type": "urun.admission", "status": "queued"})) is None
         assert (
             adapter._adapt(
@@ -1114,9 +1129,22 @@ class TestAdapter:
         assert adapted is not None
         assert events == [
             ("queued", None),
+            ("queued", "position 2, waited 30s"),
+            ("queued", None),
             ("failed", "queue-wait budget expired"),
             ("ready", None),
         ]
+
+    def test_an_expired_queue_wait_reports_failed_and_stays_an_error(self):
+        from pipecat.services.openai.realtime import events
+
+        session: list[tuple[str, str | None]] = []
+        adapter = _ServerEventAdapter(None, on_session_event=lambda e, r: session.append((e, r)))
+        adapted = adapter._adapt(QUEUE_TIMEOUT_EVENT)
+        reason = "This model is in high demand, please retry in a few seconds"
+        assert session == [("failed", reason)]
+        # Still dispatched, so the parent raises its ErrorFrame.
+        assert events.parse_server_event(adapted).error.code == "queue_timeout"
 
     def test_a_raising_session_event_callback_cannot_kill_the_loop(self):
         def boom(event, detail):
@@ -1517,9 +1545,8 @@ class TestWire:
         assert not any(isinstance(f, ErrorFrame) for f in up)
 
     async def test_unmodeled_event_does_not_kill_the_session(self, voice_server):
-        # The capacity-admission event (``session.queued``) has no model on
-        # either supported Pipecat version; the adapter drops it and the
-        # turn after it still plays.
+        # An event with no Pipecat model: the adapter drops it and the turn
+        # after it still plays.
         voice_server.inject_unknown = True
         down, up = await _run_voice_test(
             voice_server,

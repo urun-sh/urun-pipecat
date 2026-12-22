@@ -6,6 +6,21 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.1.8] — 2026-12-22
+
+### Fixed
+
+- `UrunRealtimeVoiceService` now reports `session.queued`: it logs the wait at
+  INFO and calls `session_events` with `queued` and, when the server sends
+  them, the queue position and seconds waited. The microphone example shows
+  “Waiting for voice capacity…” instead of staying on “Connecting…”. Reported
+  by Mark Pupilli.
+- A server error event with no `event_id`, such as `queue_timeout` when the
+  capacity wait expires, now reaches the pipeline as an `ErrorFrame` instead
+  of being dropped as unparseable. `queue_timeout` also calls `session_events`
+  with `failed` and the server's message, and the microphone example ends the
+  session with that reason.
+
 ### Added
 
 - `examples/voice-agent-bot.py`: a single-file voice agent on Pipecat's

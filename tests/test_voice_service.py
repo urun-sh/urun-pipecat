@@ -120,7 +120,7 @@ class FakeUrunVoiceServer:
       ``session.updated`` — the endpoint transcribes with the model the
       session was dialed with.
     - An unmodeled event before the turn when ``inject_unknown`` is set —
-      the capacity-admission event a consumer must survive.
+      one a consumer must survive.
     - A typed error event before the turn when ``pending_error`` is set.
     - The connection closes after the turn when ``close_after_turn`` is set,
       like a session the server ended.
@@ -379,8 +379,8 @@ class FakeUrunVoiceServer:
             await self._emit_scripted_turn(websocket, spec)
             return
         if self.inject_unknown:
-            # The capacity-admission event Pipecat has no model for.
-            await websocket.send(json.dumps({"type": "session.queued", "event_id": "srv_queued"}))
+            # An event Pipecat has no model for and the adapter does not handle.
+            await websocket.send(json.dumps({"type": "urun.unmodeled", "event_id": "srv_unknown"}))
         if self.pending_error is not None:
             await websocket.send(json.dumps(self.pending_error))
             self.pending_error = None
@@ -1095,6 +1095,9 @@ class TestAdapter:
     def test_session_events_reach_the_callback(self):
         events: list[tuple[str, str | None]] = []
         adapter = _ServerEventAdapter(None, on_session_event=lambda e, r: events.append((e, r)))
+        assert adapter._adapt(json.dumps({"type": "session.queued"})) is None
+        update = {"type": "session.queued", "position": 2, "waited_ms": 30299}
+        assert adapter._adapt(json.dumps(update)) is None
         assert adapter._adapt(json.dumps({"type": "urun.admission", "status": "queued"})) is None
         assert (
             adapter._adapt(
@@ -1113,6 +1116,8 @@ class TestAdapter:
         )
         assert adapted is not None
         assert events == [
+            ("queued", None),
+            ("queued", "position 2, waited 30s"),
             ("queued", None),
             ("failed", "queue-wait budget expired"),
             ("ready", None),
@@ -1517,9 +1522,8 @@ class TestWire:
         assert not any(isinstance(f, ErrorFrame) for f in up)
 
     async def test_unmodeled_event_does_not_kill_the_session(self, voice_server):
-        # The capacity-admission event (``session.queued``) has no model on
-        # either supported Pipecat version; the adapter drops it and the
-        # turn after it still plays.
+        # An event with no Pipecat model: the adapter drops it and the turn
+        # after it still plays.
         voice_server.inject_unknown = True
         down, up = await _run_voice_test(
             voice_server,

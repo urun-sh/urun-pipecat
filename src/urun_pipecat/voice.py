@@ -213,11 +213,8 @@ class _ServerEventAdapter:
       response is the only signal that the agent's turn ended, and
       dropping it would wedge the bot's speaking state.
 
-    - uRun's ``urun.admission`` waiting status is dropped (the parent has
-      no model for it) but reported at INFO while the session waits for a
-      seat — the only traffic on the socket until admission — and at
-      WARNING for a terminal verdict, which the server follows by closing
-      the socket.
+    - ``session.queued`` and ``urun.admission`` go to the session callback
+      and logs rather than the parent, which has no model for them.
 
     - The ``urun.transcript_preview`` vendor events (the display-preview
       opt-in's server side) have no model on any supported Pipecat
@@ -413,6 +410,18 @@ class _ServerEventAdapter:
         elif kind == "response.done":
             # A new response's items start without streamed deltas.
             self._transcript_delta_items.clear()
+        if kind == "session.queued":
+            details = []
+            position = raw.get("position")
+            waited = raw.get("waited_ms")
+            if type(position) is int and position >= 0:
+                details.append(f"position {position}")
+            if type(waited) is int and waited >= 0:
+                details.append(f"waited {waited // 1000}s")
+            detail = ", ".join(details)
+            logger.info("session admission: queued" + (f" ({detail})" if detail else ""))
+            self._emit_session_event("queued", detail or None)
+            return None
         if kind == "urun.admission":
             # The dial's waiting status, sent while the session waits for a
             # seat — the only traffic on the socket until admission, so a

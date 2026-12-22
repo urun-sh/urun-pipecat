@@ -115,8 +115,10 @@ Speak first: the agent answers each turn and does not greet you.
 - When the user cuts a reply short, its transcript still holds the whole
   reply the model wrote, including the words that were never played.
 - A new session can wait for capacity before it starts. While it waits, the
-  server sends only `session.queued` events. With four sessions opened at
-  once, the third waited 3 s and the fourth 14 s.
+  server sends `session.queued` events. The microphone example displays
+  “Waiting for voice capacity…” with the position and elapsed wait when
+  supplied. Custom pipelines can use the `session_events` callback to
+  distinguish `queued` from `ready`.
 
 ## Compatibility and license
 

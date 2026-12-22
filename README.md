@@ -118,7 +118,11 @@ Speak first: the agent answers each turn and does not greet you.
   server sends `session.queued` events. The microphone example displays
   “Waiting for voice capacity…” with the position and elapsed wait when
   supplied. Custom pipelines can use the `session_events` callback to
-  distinguish `queued` from `ready`.
+  distinguish `queued` from `ready`. If the wait expires, the server sends a
+  `queue_timeout` error and closes the session: the callback gets `failed`
+  with the server's message, the pipeline gets an `ErrorFrame`, and the
+  microphone example ends. The example's own 60-second session limit also
+  counts time spent waiting.
 
 ## Compatibility and license
 

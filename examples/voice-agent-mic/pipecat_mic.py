@@ -411,6 +411,13 @@ async def run_session(
     """
     if terminal is None:
         terminal = VoiceTerminal()
+    failed = asyncio.Event()
+
+    def on_session_event(event: str, detail: str | None = None):
+        terminal.on_session_event(event, detail)
+        if event == "failed":
+            failed.set()
+
     worker = PipelineWorker(
         build_pipeline(
             mic,
@@ -419,7 +426,7 @@ async def run_session(
             base_url=base_url,
             user_captions=user_captions,
             user_previews=user_previews,
-            on_session_event=terminal.on_session_event,
+            on_session_event=on_session_event,
             pipeline_factory=pipeline_factory,
         ),
         params=PipelineParams(
@@ -433,9 +440,13 @@ async def run_session(
     ended: list[str] = []
 
     async def end_session():
-        await asyncio.sleep(session_seconds)
-        reason = f"{session_seconds:g}s limit reached, ending"
-        ended.append(reason)
+        try:
+            await asyncio.wait_for(failed.wait(), session_seconds)
+        except TimeoutError:
+            reason = f"{session_seconds:g}s limit reached, ending"
+        else:
+            # The endpoint gave up on the session; nothing more can happen.
+            reason = "admission failed, ending"
         terminal.on_session_ended(reason)
         await worker.queue_frame(EndFrame())
 

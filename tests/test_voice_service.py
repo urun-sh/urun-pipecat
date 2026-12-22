@@ -72,6 +72,18 @@ TURN_TEXT = "".join(TURN_TEXT_DELTAS)
 # user speaks, then the completed transcript.
 INPUT_TEXT = "What is two plus three?"
 
+# The endpoint's typed expiry of a queued dial, as it is sent: no ``event_id``.
+QUEUE_TIMEOUT_EVENT = json.dumps(
+    {
+        "type": "error",
+        "error": {
+            "type": "server_error",
+            "code": "queue_timeout",
+            "message": "This model is in high demand, please retry in a few seconds",
+        },
+    }
+)
+
 
 async def _wait_until(predicate, tries: int = 20, delay: float = 0.05) -> None:
     """Give the server's coroutine a beat to record what it received.
@@ -1122,6 +1134,17 @@ class TestAdapter:
             ("failed", "queue-wait budget expired"),
             ("ready", None),
         ]
+
+    def test_an_expired_queue_wait_reports_failed_and_stays_an_error(self):
+        from pipecat.services.openai.realtime import events
+
+        session: list[tuple[str, str | None]] = []
+        adapter = _ServerEventAdapter(None, on_session_event=lambda e, r: session.append((e, r)))
+        adapted = adapter._adapt(QUEUE_TIMEOUT_EVENT)
+        reason = "This model is in high demand, please retry in a few seconds"
+        assert session == [("failed", reason)]
+        # Still dispatched, so the parent raises its ErrorFrame.
+        assert events.parse_server_event(adapted).error.code == "queue_timeout"
 
     def test_a_raising_session_event_callback_cannot_kill_the_loop(self):
         def boom(event, detail):
